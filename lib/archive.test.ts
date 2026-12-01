@@ -3,16 +3,24 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __closeDb, __setTestDbToMemory } from './db';
-import { executeArchive, previewArchive } from './archive';
+import { executeArchive, inspectArchiveRun, previewArchive } from './archive';
 import {
   addDelete,
   addKeep,
+  archiveRunLocks,
+  claimArchiveRun,
+  createArchiveRun,
+  getArchiveRun,
   listArchiveEpisodes,
+  markInterruptedArchiveRuns,
+  recentArchiveRuns,
+  recordArchiveProgress,
   replaceArrItems,
   upsertMediaBatch,
   type UpsertMediaInput,
 } from './queries';
 import { setArchivePlaceholderConfig, setSonarrInstances, writeSetting } from './settings';
+import { startScheduler } from './scheduler';
 
 const item: UpsertMediaInput = {
   ratingKey: 'show',
@@ -47,15 +55,53 @@ beforeEach(() => {
 afterAll(() => __closeDb());
 
 describe('Sonarr archive workflow', () => {
-  it.each(['active', 'offline'] as const)('blocks deletion on a late Silo check: %s', async (outcome) => {
+  it('retains interrupted locks and phase evidence beyond the audit window at startup', () => {
+    const create = (id: string, ratingKey: string, status = 'previewed', arrId = 7) =>
+      createArchiveRun({ id, ratingKey, status, requestedBy: 'admin', releaseMode: 'archive_existing',
+        instanceId: 's1', arrId, planHash: null, preview: {} });
+    vi.useFakeTimers();
+    const fetchMock = vi.fn();
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      vi.setSystemTime(new Date('2026-01-01T00:00:00Z'));
+      const evidence = { phase: 'deleting_files', fileIds: [11], monitoringSnapshot: { monitored: true } };
+      create('interrupted', 'show');
+      expect(claimArchiveRun('interrupted')).toBe(true);
+      recordArchiveProgress('interrupted', evidence);
+      create('no-phase', 'other', 'executing', 8);
+      create('already-review', 'third', 'needs_review', 9);
+      vi.setSystemTime(new Date('2026-01-02T00:00:00Z'));
+      for (let n = 0; n < 51; n++) create(`new-${n}`, 'show', 'previewed');
+      expect(recentArchiveRuns().map((run) => run.id)).not.toContain('interrupted');
+
+      startScheduler();
+      expect(getArchiveRun('interrupted')).toMatchObject({ status: 'needs_review', executedAt: null,
+        result: { ...evidence, reason: 'archive_interrupted', interruptedAt: Math.floor(Date.now() / 1000) } });
+      expect(getArchiveRun('no-phase')).toMatchObject({ status: 'needs_review', result: { reason: 'archive_interrupted' } });
+      expect(getArchiveRun('already-review')?.result).toBeNull();
+      expect(archiveRunLocks().map((run) => run.id)).toEqual(['no-phase', 'interrupted', 'already-review']);
+      expect(claimArchiveRun('new-0')).toBe(false);
+      expect(getArchiveRun('new-0')?.status).toBe('previewed');
+      expect(markInterruptedArchiveRuns()).toBe(0);
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      vi.clearAllTimers();
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each(['active', 'offline', 'conflicting edit'] as const)('blocks deletion on a late Silo check: %s', async (outcome) => {
     writeSetting('silo_protection_enabled', '1');
     writeSetting('silo_url', 'http://silo');
     writeSetting('silo_api_key', 'key');
     writeSetting('tautulli_url', 'http://tautulli');
     writeSetting('tautulli_api_key', 'key');
     const page = (items: unknown[]) => json({ items, page: { has_more: false } });
-    const series = { id: 7, title: 'Show', tvdbId: 123, seasons: [{ seasonNumber: 1 }] };
+    const original = { id: 7, title: 'Show', tvdbId: 123, monitored: false, monitorNewItems: 'none', seasons: [{ seasonNumber: 1, monitored: true }] };
+    let series = original;
     let updated = false;
+    let monitored = true;
     const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
       const url = new URL(input);
       if (url.hostname === 'tautulli') return json({ response: { result: 'success', data: { sessions: [] } } });
@@ -68,11 +114,16 @@ describe('Sonarr archive workflow', () => {
           ? [{ content_id: 'episode-1', type: 'episode', series_id: 'series-1' }]
           : [{ content_id: 'series-1', type: 'series', tvdb_id: '123' }]);
       }
-      if (init?.method === 'PUT') { updated = true; return json({}); }
+      if (init?.method === 'PUT') {
+        const body = JSON.parse(String(init.body));
+        if (url.pathname.endsWith('/series/7')) { series = body; updated = true; }
+        else if (url.pathname.endsWith('/episode/monitor')) monitored = body.monitored;
+        return json(body);
+      }
       if (url.pathname.endsWith('/series')) return json([series]);
-      if (url.pathname.endsWith('/series/7')) return json(series);
+      if (url.pathname.endsWith('/series/7')) return json(updated && outcome === 'conflicting edit' ? { ...series, monitorNewItems: 'none' } : series);
       if (url.pathname.endsWith('/episodefile')) return json([{ id: 11, size: 300 }]);
-      if (url.pathname.endsWith('/episode')) return json([{ id: 101, episodeFileId: 11, seasonNumber: 1, episodeNumber: 1, hasFile: true }]);
+      if (url.pathname.endsWith('/episode')) return json([{ id: 101, monitored, episodeFileId: 11, seasonNumber: 1, episodeNumber: 1, hasFile: true }]);
       if (url.pathname.endsWith('/queue')) return json({ records: [] });
       return json({}, 404);
     });
@@ -80,9 +131,57 @@ describe('Sonarr archive workflow', () => {
     const preview = await previewArchive('show', 'admin');
     expect(preview.ready).toBe(true);
     expect(await executeArchive(preview.runId!, 'admin')).toMatchObject({ ok: false,
-      reason: outcome === 'active' ? 'silo_active_playback' : 'silo_unverifiable' });
+      reason: outcome === 'offline' ? 'silo_unverifiable' : 'silo_active_playback',
+      monitoring: outcome === 'conflicting edit' ? 'needs_review' : 'restored' });
     expect(updated).toBe(true);
+    expect(monitored).toBe(outcome !== 'conflicting edit');
+    if (outcome !== 'conflicting edit') expect(series).toEqual(original);
+    expect(getArchiveRun(preview.runId!)?.status).toBe(outcome === 'conflicting edit' ? 'needs_review' : 'blocked');
     expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+  });
+
+  it('journals an ambiguous delete and blocks another preview from executing the same series', async () => {
+    const series = { id: 7, title: 'Show', tvdbId: 123, seasons: [{ seasonNumber: 1, monitored: true }] };
+    let deleteCalls = 0;
+    let listedFiles = [{ id: 11, size: 300 }];
+    let secondId: string;
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      const { pathname } = new URL(input);
+      if (init?.method === 'PUT') return json({});
+      if (init?.method === 'DELETE') {
+        deleteCalls++;
+        expect(await executeArchive(secondId, 'admin')).toMatchObject({ ok: false, reason: 'archive_conflict' });
+        throw new DOMException('Timed out', 'TimeoutError');
+      }
+      if (pathname.endsWith('/series')) return json([series]);
+      if (pathname.endsWith('/series/7')) return json(series);
+      if (pathname.endsWith('/episodefile')) return json(listedFiles);
+      if (pathname.endsWith('/episode')) return json([{ id: 101, episodeFileId: 11, hasFile: true }]);
+      if (pathname.endsWith('/queue')) return json({ records: [] });
+      return json({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const first = await previewArchive('show', 'admin');
+    secondId = (await previewArchive('show', 'admin')).runId!;
+    expect(secondId).toBeTruthy();
+    expect(await executeArchive(first.runId!, 'admin')).toMatchObject({ ok: false, reason: 'delete_outcome_unknown' });
+    expect(getArchiveRun(first.runId!)).toMatchObject({ status: 'needs_review', result: { deleteAcknowledged: false, fileIds: [11] } });
+    const stored = getArchiveRun(first.runId!);
+    fetchMock.mockClear();
+    expect(await inspectArchiveRun(first.runId!)).toMatchObject({ ok: true, runStatus: 'needs_review', listedFileIds: [11], unlistedFileIds: [], monitoring: 'unknown' });
+    expect(fetchMock.mock.calls).toHaveLength(3);
+    expect(fetchMock.mock.calls.every(([, init]) => init?.method === 'GET')).toBe(true);
+    listedFiles = [{ id: 12, size: 100 }];
+    expect(await inspectArchiveRun(first.runId!)).toMatchObject({ ok: true, listedFileIds: [], unlistedFileIds: [11], otherFileCount: 1 });
+    listedFiles = [{ id: 12, size: 100 }, { id: 12, size: 100 }];
+    expect(await inspectArchiveRun(first.runId!)).toEqual({ ok: false, reason: 'sonarr_unavailable' });
+    expect(getArchiveRun(first.runId!)).toEqual(stored);
+    expect(await executeArchive(secondId, 'admin')).toMatchObject({ ok: false, reason: 'archive_conflict' });
+    expect(deleteCalls).toBe(1);
+    setSonarrInstances([{ id: 's1', name: 'Other', url: 'http://other', apiKey: 'key' }]);
+    fetchMock.mockClear();
+    expect(await inspectArchiveRun(first.runId!)).toEqual({ ok: false, reason: 'archive_identity_unverified' });
+    expect(fetchMock).not.toHaveBeenCalled();
   });
 
   it('lets a remove_title decision veto archive_existing', async () => {

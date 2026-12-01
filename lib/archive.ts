@@ -31,6 +31,7 @@ import {
   listArchiveTargets,
   logEvent,
   recentArchiveRuns,
+  recordArchiveProgress,
   replacePreparedArchiveEpisodes,
   setArchiveEpisodesStatus,
 } from './queries';
@@ -67,6 +68,8 @@ export type ArchiveBlockReason =
   | 'no_episode_files'
   | 'placeholder_unavailable'
   | 'stale_preview'
+  | 'archive_conflict'
+  | 'delete_outcome_unknown'
   | 'already_executed';
 
 export interface ArchivePreview {
@@ -284,6 +287,83 @@ export async function archiveDashboard() {
   };
 }
 
+const archiveInstanceFingerprint = (url: string) => createHash('sha256').update(url).digest('hex');
+
+type MonitoringSnapshot = {
+  monitored?: boolean;
+  monitorNewItems?: string;
+  seasons?: { seasonNumber: number; monitored?: boolean }[];
+  episodes: { id: number; monitored?: boolean }[];
+};
+
+export type ArchiveInspection = {
+  ok: false;
+  reason: 'not_found' | 'not_reviewable' | 'archive_identity_unverified' | 'sonarr_unavailable';
+} | {
+  ok: true;
+  checkedAt: number;
+  runStatus: 'executing' | 'needs_review';
+  listedFileIds: number[];
+  unlistedFileIds: number[];
+  otherFileCount: number;
+  monitoring: 'matches_original' | 'differs' | 'unknown';
+};
+
+/** Observes Sonarr's inventory, not the physical disk or the outcome of an earlier request. */
+export async function inspectArchiveRun(id: string): Promise<ArchiveInspection> {
+  const run = getArchiveRun(id);
+  if (!run) return { ok: false, reason: 'not_found' };
+  if (run.status !== 'needs_review' && run.status !== 'executing') return { ok: false, reason: 'not_reviewable' };
+  const record = run.result as { target?: { fingerprint: string; tvdbId?: number; imdbId?: string };
+    fileIds?: number[]; monitoringSnapshot?: MonitoringSnapshot } | null;
+  const target = record?.target;
+  const inst = getSonarrInstances().find((item) => item.id === run.instanceId);
+  const isId = (value: number) => Number.isSafeInteger(value) && value > 0;
+  if (!inst?.url || !inst.apiKey || !run.arrId || !isId(run.arrId) || !target ||
+      target.fingerprint !== archiveInstanceFingerprint(inst.url) ||
+      (!target.tvdbId && !target.imdbId) || !Array.isArray(record.fileIds) || !record.fileIds.length ||
+      !record.fileIds.every(isId) || new Set(record.fileIds).size !== record.fileIds.length) {
+    return { ok: false, reason: 'archive_identity_unverified' };
+  }
+  try {
+    const [series, files, episodes] = await Promise.all([
+      getSonarrSeries(inst, run.arrId), getSonarrEpisodeFiles(inst, run.arrId), getSonarrEpisodes(inst, run.arrId),
+    ]);
+    const currentRun = getArchiveRun(id);
+    const currentInstance = getSonarrInstances().find((item) => item.id === inst.id);
+    if (series?.id !== run.arrId || (target.tvdbId && series.tvdbId !== target.tvdbId) ||
+        (target.imdbId && series.imdbId !== target.imdbId) || currentInstance?.url !== inst.url ||
+        currentInstance?.apiKey !== inst.apiKey || currentRun?.status !== run.status ||
+        JSON.stringify(currentRun.result) !== JSON.stringify(record)) return { ok: false, reason: 'archive_identity_unverified' };
+    const validRows = (rows: { id: number; seriesId?: number }[]) => Array.isArray(rows) &&
+      rows.every((row) => row && isId(row.id) && (row.seriesId == null || row.seriesId === run.arrId)) &&
+      new Set(rows.map((row) => row.id)).size === rows.length;
+    if (!validRows(files) || !validRows(episodes)) return { ok: false, reason: 'sonarr_unavailable' };
+    const expected = new Set(record.fileIds);
+    const listed = new Set(files.map((file) => file.id));
+    const snapshot = record.monitoringSnapshot;
+    const flags = <T>(rows: T[], key: (row: T) => number, flag: (row: T) => boolean | undefined) =>
+      rows.map((row) => [key(row), flag(row)] as const).sort(([a], [b]) => a - b);
+    let monitoring: 'matches_original' | 'differs' | 'unknown' = 'unknown';
+    if (snapshot && typeof snapshot.monitored === 'boolean' && typeof series.monitored === 'boolean' &&
+        typeof snapshot.monitorNewItems === 'string' && typeof series.monitorNewItems === 'string' &&
+        Array.isArray(snapshot.seasons) && Array.isArray(series.seasons) && Array.isArray(snapshot.episodes) &&
+        [...snapshot.seasons, ...series.seasons, ...snapshot.episodes, ...episodes].every((row) => typeof row?.monitored === 'boolean')) {
+      monitoring = snapshot.monitored === series.monitored && snapshot.monitorNewItems === series.monitorNewItems &&
+        JSON.stringify(flags(snapshot.seasons, (row) => row.seasonNumber, (row) => row.monitored)) ===
+        JSON.stringify(flags(series.seasons, (row) => row.seasonNumber, (row) => row.monitored)) &&
+        JSON.stringify(flags(snapshot.episodes, (row) => row.id, (row) => row.monitored)) ===
+        JSON.stringify(flags(episodes, (row) => row.id, (row) => row.monitored)) ? 'matches_original' : 'differs';
+    }
+    return { ok: true, checkedAt: Math.floor(Date.now() / 1000), runStatus: run.status,
+      listedFileIds: [...expected].filter((file) => listed.has(file)),
+      unlistedFileIds: [...expected].filter((file) => !listed.has(file)),
+      otherFileCount: files.filter((file) => !expected.has(file.id)).length, monitoring };
+  } catch {
+    return { ok: false, reason: 'sonarr_unavailable' };
+  }
+}
+
 export async function previewArchive(
   ratingKey: string,
   requestedBy: string
@@ -404,23 +484,29 @@ export async function executeArchive(runId: string, requestedBy: string) {
     return { ok: false, reason: 'already_executed' as ArchiveBlockReason };
   }
   if (!claimArchiveRun(runId)) {
-    return { ok: false, reason: 'already_executed' as ArchiveBlockReason };
+    return { ok: false, reason: 'archive_conflict' as ArchiveBlockReason };
   }
 
-  const target = await currentArchiveTarget(run.ratingKey);
+  const preflight = await (async () => {
+    const target = await currentArchiveTarget(run.ratingKey);
+    const resolved = target && !target.keptByAnyone && target.effectiveMode === 'archive_existing'
+      ? await resolveUniqueTarget(target.guidTvdb, target.guidImdb, target.instanceId, target.arrId)
+      : null;
+    return { target, resolved, placeholderConfig: getArchivePlaceholderConfig(), siloConfig: getSiloProtection() };
+  })().catch((error: unknown) => {
+    finishArchiveRun(runId, 'failed', { reason: 'sonarr_unavailable', message: String(error) });
+    return null;
+  });
+  if (!preflight) return { ok: false, reason: 'sonarr_unavailable' as const };
+  const { target, resolved, placeholderConfig, siloConfig } = preflight;
   if (!target || target.keptByAnyone || target.effectiveMode !== 'archive_existing') {
     const reason: ArchiveBlockReason = target?.keptByAnyone ? 'keep_veto' : 'stale_preview';
     finishArchiveRun(runId, 'blocked', { reason, requestedBy });
     return { ok: false, reason };
   }
 
-  const resolved = await resolveUniqueTarget(
-    target.guidTvdb,
-    target.guidImdb,
-    target.instanceId,
-    target.arrId
-  );
   if (
+    !resolved ||
     typeof resolved === 'string' ||
     resolved.inst.id !== run.instanceId ||
     resolved.series.id !== run.arrId
@@ -431,11 +517,16 @@ export async function executeArchive(runId: string, requestedBy: string) {
     return { ok: false, reason };
   }
 
-  const placeholderConfig = getArchivePlaceholderConfig();
   let placeholderPlans: PlaceholderPlan[] = [];
   let manifestEpisodeIds: number[] = [];
   let sonarrDeleteCompleted = false;
-  const siloConfig = getSiloProtection();
+  let deleteStarted = false;
+  let monitoringStarted = false;
+  let restoreMonitoring: (() => Promise<boolean>) | undefined;
+  let monitoringSnapshot: MonitoringSnapshot | undefined;
+  let requestedFileIds: number[] = [];
+  const evidence = () => ({ target: { fingerprint: archiveInstanceFingerprint(resolved.inst.url),
+    tvdbId: resolved.series.tvdbId, imdbId: resolved.series.imdbId }, fileIds: requestedFileIds, monitoringSnapshot });
   try {
     const [series, files, episodes, queue] = await Promise.all([
       getSonarrSeries(resolved.inst, resolved.series.id),
@@ -518,19 +609,61 @@ export async function executeArchive(runId: string, requestedBy: string) {
         monitored: false,
       })),
     };
+    monitoringSnapshot = {
+      monitored: series.monitored, monitorNewItems: series.monitorNewItems, seasons: series.seasons,
+      episodes: episodes.map(({ id, monitored }) => ({ id, monitored })),
+    };
+    // Compensate only known, acknowledged preparation changes and only if a fresh
+    // read still matches the monitoring state we set. Never restore after DELETE.
+    requestedFileIds = files.map((file) => file.id);
+    recordArchiveProgress(runId, { phase: 'preparing_monitoring', ...evidence() });
+    monitoringStarted = true;
     await updateSonarrSeries(resolved.inst, updated);
     await setSonarrEpisodesMonitored(
       resolved.inst,
       episodes.map((episode) => episode.id),
       false
     );
+    restoreMonitoring = async () => {
+      const sameInstance = () => getSonarrInstances().some((inst) => inst.id === resolved.inst.id &&
+        inst.url === resolved.inst.url && inst.apiKey === resolved.inst.apiKey);
+      if (!sameInstance()) return false;
+      const readMonitoring = () => Promise.all([
+        getSonarrSeries(resolved.inst, series.id), getSonarrEpisodes(resolved.inst, series.id),
+      ]);
+      const seasonFlags = (value: SonarrSeries) => JSON.stringify((value.seasons ?? [])
+        .map(({ seasonNumber, monitored }) => [seasonNumber, monitored]).sort((a, b) => Number(a[0]) - Number(b[0])));
+      const episodeFlags = (value: SonarrEpisode[]) => JSON.stringify(value
+        .map(({ id, monitored }) => [id, monitored]).sort((a, b) => Number(a[0]) - Number(b[0])));
+      const [current, currentEpisodes] = await readMonitoring();
+      if (!sameInstance() || current.id !== series.id || current.tvdbId !== series.tvdbId || current.imdbId !== series.imdbId ||
+          typeof series.monitored !== 'boolean' || typeof series.monitorNewItems !== 'string' ||
+          !series.seasons || series.seasons.some((season) => typeof season.monitored !== 'boolean') ||
+          episodes.some((episode) => typeof episode.monitored !== 'boolean') ||
+          current.monitored !== true || current.monitorNewItems !== 'all' || seasonFlags(current) !== seasonFlags(updated) ||
+          episodeFlags(currentEpisodes) !== episodeFlags(episodes.map((episode) => ({ ...episode, monitored: false })))) return false;
+      const oldSeasons = new Map(series.seasons.map((season) => [season.seasonNumber, season.monitored]));
+      await updateSonarrSeries(resolved.inst, { ...current, monitored: series.monitored,
+        monitorNewItems: series.monitorNewItems, seasons: current.seasons?.map((season) => ({
+          ...season, monitored: oldSeasons.get(season.seasonNumber),
+        })) });
+      if (!sameInstance()) return false;
+      await setSonarrEpisodesMonitored(resolved.inst, episodes.filter((episode) => episode.monitored).map((episode) => episode.id), true);
+      const [verified, verifiedEpisodes] = await readMonitoring();
+      return verified.id === series.id && verified.monitored === series.monitored &&
+        verified.monitorNewItems === series.monitorNewItems && seasonFlags(verified) === seasonFlags(series) &&
+        episodeFlags(verifiedEpisodes) === episodeFlags(episodes);
+    };
     await verifyPlayback(recheckSince);
+    recordArchiveProgress(runId, { phase: 'deleting_files', ...evidence() });
+    deleteStarted = true;
     await deleteSonarrEpisodeFiles(
       resolved.inst,
-      files.map((file) => file.id),
+      requestedFileIds,
       series.id
     );
     sonarrDeleteCompleted = true;
+    recordArchiveProgress(runId, { phase: 'delete_acknowledged', ...evidence() });
     await setSonarrEpisodesMonitored(
       resolved.inst,
       plannedEpisodes.episodeIds,
@@ -590,8 +723,11 @@ export async function executeArchive(runId: string, requestedBy: string) {
     );
     return result;
   } catch (error) {
-    if (placeholderConfig.enabled) {
-      cleanupStaging(placeholderConfig.archiveRoot, placeholderPlans[0]?.stagingPath);
+    const restored = !deleteStarted && restoreMonitoring ? await restoreMonitoring().catch(() => false) : false;
+    const uncertainDelete = deleteStarted && !sonarrDeleteCompleted;
+    if (placeholderConfig.enabled && !uncertainDelete) {
+      try { cleanupStaging(placeholderConfig.archiveRoot, placeholderPlans[0]?.stagingPath); }
+      catch { logEvent('warn', 'archive', `Could not clean archive staging for run ${runId}.`); }
       if (manifestEpisodeIds.length > 0) {
         setArchiveEpisodesStatus(
           resolved.inst.id,
@@ -603,10 +739,14 @@ export async function executeArchive(runId: string, requestedBy: string) {
     }
     const result = {
       ok: false,
-      reason: error instanceof ArchivePlaybackBlocked ? error.reason : 'sonarr_unavailable' as const,
+      reason: uncertainDelete ? 'delete_outcome_unknown' as const : error instanceof ArchivePlaybackBlocked ? error.reason : 'sonarr_unavailable' as const,
       ...(error instanceof ArchivePlaybackBlocked ? {} : { message: String(error) }),
+      ...(monitoringStarted && !deleteStarted ? { monitoring: restored ? 'restored' : 'needs_review' } : {}),
+      ...(monitoringStarted && !restored ? evidence() : {}),
+      ...(deleteStarted ? { deleteAcknowledged: sonarrDeleteCompleted } : {}),
     };
-    finishArchiveRun(runId, error instanceof ArchivePlaybackBlocked ? 'blocked' : 'failed', result);
+    const needsReview = deleteStarted || (monitoringStarted && !restored);
+    finishArchiveRun(runId, needsReview ? 'needs_review' : error instanceof ArchivePlaybackBlocked ? 'blocked' : 'failed', result);
     logEvent('error', 'archive', `Archive failed for ${target.title}: ${String(error)}`);
     return result;
   }

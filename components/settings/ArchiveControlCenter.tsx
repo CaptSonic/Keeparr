@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { formatBytes, formatDate } from '@/lib/i18n';
 import { useLocale } from '../LocaleProvider';
 import { Card, btnCls, btnGhost, inputCls } from './ui';
+import type { ArchiveInspection } from '@/lib/archive';
 
 interface Target {
   ratingKey: string;
@@ -36,6 +37,7 @@ interface Run {
   createdAt: number;
   executedAt: number | null;
   preview: { title?: string; fileCount?: number };
+  result?: { phase?: string; reason?: string; monitoring?: string } | null;
 }
 
 interface ArchivedEpisode {
@@ -70,17 +72,35 @@ export default function ArchiveControlCenter() {
   const de = locale === 'de';
   const [targets, setTargets] = useState<Target[]>([]);
   const [runs, setRuns] = useState<Run[]>([]);
+  const [locks, setLocks] = useState<Run[] | null>(null);
+  const [locksUnavailable, setLocksUnavailable] = useState(false);
   const [episodes, setEpisodes] = useState<ArchivedEpisode[]>([]);
   const [settings, setSettings] = useState<PlaceholderSettings | null>(null);
   const [sonarrInstances, setSonarrInstances] = useState<SonarrInstance[]>([]);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState('');
+  const [inspecting, setInspecting] = useState(false);
+  const [inspection, setInspection] = useState<{ runId: string; result: ArchiveInspection } | null>(null);
+
+  const loadLocks = useCallback(async () => {
+    try {
+      const response = await fetch('/api/admin/archive?locks=1', { cache: 'no-store' });
+      if (!response.ok) throw new Error('archive_locks_unavailable');
+      const data = await response.json();
+      if (!Array.isArray(data.locks)) throw new Error('invalid_archive_locks');
+      setLocks(data.locks);
+      setLocksUnavailable(false);
+    } catch {
+      setLocksUnavailable(true);
+    }
+  }, []);
 
   const load = useCallback(async () => {
     const [response, settingsResponse] = await Promise.all([
       fetch('/api/admin/archive', { cache: 'no-store' }),
       fetch('/api/admin/settings', { cache: 'no-store' }),
+      loadLocks(),
     ]);
     if (!response.ok || !settingsResponse.ok) throw new Error('load_failed');
     const [data, settingsData] = await Promise.all([response.json(), settingsResponse.json()]);
@@ -89,7 +109,7 @@ export default function ArchiveControlCenter() {
     setEpisodes(data.episodes ?? []);
     setSettings(settingsData.archivePlaceholders ?? null);
     setSonarrInstances(settingsData.sonarr?.instances ?? []);
-  }, []);
+  }, [loadLocks]);
 
   useEffect(() => {
     load().catch(() =>
@@ -106,7 +126,24 @@ export default function ArchiveControlCenter() {
     if (reason === 'silo_recent_playback') return de ? 'Kürzlich in Silo angesehen' : 'Recently played in Silo';
     if (reason === 'silo_unverifiable') return de ? 'Wiedergabe nicht sicher prüfbar' : 'Playback could not be verified';
     if (reason === 'active_playback') return de ? 'Läuft gerade in Plex oder ist dort pausiert' : 'Playing or paused in Plex';
+    if (reason === 'archive_conflict') return de ? 'Für diese Serie läuft bereits eine Archivierung oder ein früherer Lauf muss geprüft werden' : 'An archive is running for this series or a previous run needs review';
+    if (reason === 'archive_interrupted') return de ? 'Durch Keeparr-Neustart unterbrochen; bitte prüfen' : 'Interrupted by Keeparr restart; review required';
+    if (reason === 'delete_outcome_unknown') return de ? 'Ausgang der Löschung unklar. Dateien und Überwachung in Sonarr prüfen; nicht erneut ausführen' : 'Deletion outcome unknown. Check files and monitoring in Sonarr; do not retry';
     return reason;
+  }
+
+  async function inspectRun(runId: string) {
+    setInspecting(true);
+    setInspection(null);
+    try {
+      const response = await fetch(`/api/admin/archive?inspect=${encodeURIComponent(runId)}`, { cache: 'no-store' });
+      if (![200, 404, 409].includes(response.status)) throw new Error('archive_inspection_failed');
+      setInspection({ runId, result: await response.json() as ArchiveInspection });
+    } catch {
+      setInspection({ runId, result: { ok: false, reason: 'sonarr_unavailable' } });
+    } finally {
+      setInspecting(false);
+    }
   }
 
   async function createPreview(ratingKey: string) {
@@ -446,25 +483,63 @@ export default function ArchiveControlCenter() {
         {episodes.length === 0 && <p className="py-4 text-sm text-slate-500">{de ? 'Noch keine manifestierten Platzhalter.' : 'No manifested placeholders yet.'}</p>}
       </Card>
 
-      <Card title={de ? 'Audit-Verlauf' : 'Audit history'}>
+      {[
+        { key: 'locks', title: de ? 'Aktive Archiv-Sperren' : 'Active archive locks', entries: locks ?? [] },
+        { key: 'audit', title: de ? 'Audit-Verlauf' : 'Audit history', entries: runs },
+      ].map(({ key, title, entries }) => <Card key={key} title={title}>
+        {key === 'locks' && <div className="mb-3 space-y-2 text-sm text-slate-400">
+          <button type="button" className={btnGhost} onClick={() => void loadLocks()}>{de ? 'Sperren aktualisieren' : 'Refresh locks'}</button>
+          {locksUnavailable ? <p role="status">{de ? 'Sperren konnten nicht aktualisiert werden. Angezeigte Daten können veraltet sein.' : 'Could not refresh locks. Displayed data may be stale.'}</p>
+            : locks === null ? <p>{de ? 'Sperren werden geladen …' : 'Loading locks …'}</p>
+            : locks.length === 0 ? <p>{de ? 'Keine aktiven Archiv-Sperren.' : 'No active archive locks.'}</p> : null}
+        </div>}
         <div className="divide-y divide-slate-800 text-sm">
-          {runs.map((run) => (
+          {entries.map((run) => (
             <div
               key={run.id}
               className="grid gap-1 py-2 sm:grid-cols-[1fr_8rem_12rem]"
             >
               <span>{run.preview?.title ?? run.ratingKey}</span>
-              <span className="text-slate-400">{run.status}</span>
+              <span className="text-slate-400">{run.status === 'needs_review' ? (de ? 'Prüfung nötig' : 'Needs review') : run.status}</span>
               <span className="text-slate-500">
                 {formatDate((run.executedAt ?? run.createdAt) * 1000, locale, {
                   dateStyle: 'short',
                   timeStyle: 'short',
                 })}
               </span>
+              {run.result?.reason && <p className="text-xs text-slate-400 sm:col-span-3">
+                {blockLabel(run.result.reason)}{run.result.monitoring === 'restored' ? (de ? ' · Überwachung wiederhergestellt' : ' · Monitoring restored') : ''}
+              </p>}
+              {(run.result?.phase || run.result?.reason === 'archive_interrupted') && <p className="text-xs text-slate-400 sm:col-span-3">
+                {de ? 'Letzte gespeicherte Phase' : 'Last recorded phase'}: {({
+                  preparing_monitoring: de ? 'Überwachung vorbereiten' : 'Prepare monitoring',
+                  deleting_files: de ? 'Löschschritt begonnen; Ausgang nicht bestätigt' : 'Deletion step started; outcome not confirmed',
+                  delete_acknowledged: de ? 'Löschung quittiert; Abschluss nicht bestätigt' : 'Deletion acknowledged; completion not confirmed',
+                } as Record<string, string>)[run.result.phase ?? ''] ?? (de ? 'Unbekannt' : 'Unknown')}
+              </p>}
+              {key === 'locks' && <div className="space-y-2 sm:col-span-3">
+                <button type="button" className={btnGhost} disabled={inspecting || busy !== null} onClick={() => void inspectRun(run.id)}>
+                  {de ? 'Sonarr-Stand prüfen' : 'Inspect Sonarr state'}
+                </button>
+                {inspection?.runId === run.id && <div role="status" className="space-y-1 break-words text-xs text-slate-400">
+                  {inspection.result.ok ? <>
+                    <p>{formatDate(inspection.result.checkedAt * 1000, locale, { dateStyle: 'short', timeStyle: 'medium' })}</p>
+                    <p>{de ? 'In Sonarr gelistete geplante Datei-IDs' : 'Planned file IDs listed in Sonarr'}: {inspection.result.listedFileIds.join(', ') || '—'}</p>
+                    <p>{de ? 'Nicht in Sonarr gelistete geplante Datei-IDs' : 'Planned file IDs not listed in Sonarr'}: {inspection.result.unlistedFileIds.join(', ') || '—'}</p>
+                    <p>{de ? 'Weitere gelistete Dateien' : 'Other listed files'}: {inspection.result.otherFileCount}</p>
+                    <p>{de ? 'Überwachung im Vergleich zum Ausgangszustand' : 'Monitoring compared to the original state'}: {({
+                      matches_original: de ? 'unverändert' : 'matches', differs: de ? 'abweichend' : 'differs', unknown: de ? 'nicht prüfbar' : 'unknown',
+                    })[inspection.result.monitoring]}</p>
+                  </> : <p>{inspection.result.reason === 'archive_identity_unverified'
+                    ? (de ? 'Lauf oder Sonarr-Ziel nicht eindeutig prüfbar. Prüfe den Zielserver manuell.' : 'Run or Sonarr target could not be verified. Check the target server manually.')
+                    : (de ? 'Kein aktueller Sonarr-Abgleich verfügbar.' : 'No current Sonarr comparison available.')}</p>}
+                  <p>{de ? 'Nur Sonarr-Inventar, kein Nachweis über Dateien auf dem Datenträger. Die Prüfsperre bleibt bestehen.' : 'Sonarr inventory only, not a disk check. The review lock remains in place.'}</p>
+                </div>}
+              </div>}
             </div>
           ))}
         </div>
-      </Card>
+      </Card>)}
     </div>
   );
 }

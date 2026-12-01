@@ -25,4 +25,19 @@ pause any external deletion handlers and review already queued titles before
 enabling this feature. Keeparr checks playback before archive preparation and
 again before sending the file deletion to Sonarr. There is no cross-server lock
 that prevents playback starting after the last check. If the final check blocks
-the deletion, any Sonarr monitoring changes already acknowledged remain in place.
+the deletion, Keeparr restores acknowledged monitoring changes only if fresh
+Sonarr reads still match the prepared state. It verifies the restoration.
+If restoration cannot be confirmed, or the delete outcome is unknown, the
+archive run requires review and blocks another execution for that series.
+Check the audit history and actual file and monitoring state in Sonarr; Keeparr
+does not automatically repeat deletion or clear a review block.
+In the archive audit history, **Inspect Sonarr state** compares the recorded
+file IDs and original monitoring flags against fresh Sonarr reads. A file ID
+not listed by Sonarr does not prove that the file is absent on disk. Older runs
+without recorded target identity require manual inspection.
+
+On Keeparr startup, interrupted archive runs become review-required without
+replaying any Sonarr requests. Their last recorded phase and evidence are
+preserved. **Active archive locks** lists all active and review-required runs
+separately from the 50-entry audit history, even when the live dashboard is
+unavailable. The list and Sonarr inspection do not release locks.

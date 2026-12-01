@@ -860,9 +860,10 @@
       "get": {
         "tags": ["admin"],
         "summary": "Pending Sonarr archive targets and durable audit history",
+        "parameters": [{ "name": "inspect", "in": "query", "schema": { "type": "string", "format": "uuid" }, "description": "Read-only Sonarr inventory and monitoring comparison for an executing or review-blocked run. Does not verify disk state or release the lock." }, { "name": "locks", "in": "query", "schema": { "type": "string", "enum": ["1"] }, "description": "Return all active archive locks from the local database without contacting Sonarr or loading the dashboard. Ignored when inspect is supplied." }],
         "description": "Read-only dashboard returning explicit archive releases and automatic running-series candidates, including candidates still observing or waiting for a successful sync. Automatic suggestions require enabled hand-off/show rules, a selected show library, trusted watch data, and no Keep. Automatic target fields include observationStatus (waiting_for_sync, observing, ready), firstEligibleAt, and dueAt (Unix seconds; null before the first successful sync). Dashboard reads never start or advance observation. Only mature automatic targets may be previewed/executed; explicit requester releases use their separate consent path.",
         "security": [{ "cookieAuth": [] }],
-        "responses": { "200": { "description": "`{targets, runs, episodes}`" } }
+        "responses": { "200": { "description": "Archive dashboard, {locks: [...]} for locks=1, or inspection with listedFileIds, unlistedFileIds, otherFileCount and monitoring comparison" }, "400": { "description": "Invalid inspection run ID" }, "404": { "description": "Run not found" }, "409": { "description": "Run or Sonarr state cannot be inspected safely" } }
       },
       "post": {
         "tags": ["admin"],

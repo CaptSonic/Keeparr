@@ -1,6 +1,6 @@
 import { isServerConfigured } from './settings';
 import { dueJobs, runJob } from './jobs';
-import { logEvent, resetInterruptedJobs } from './queries';
+import { logEvent, markInterruptedArchiveRuns, resetInterruptedJobs } from './queries';
 
 let started = false;
 
@@ -22,6 +22,12 @@ export function startScheduler(): void {
     }
   } catch {
     /* never block boot */
+  }
+  try {
+    const n = markInterruptedArchiveRuns();
+    if (n > 0) logEvent('warn', 'scheduler', `Marked ${n} interrupted archive run(s) for review; archive locks retained.`);
+  } catch {
+    // The executing rows still block another run if the database update fails.
   }
 
   const tick = () => {

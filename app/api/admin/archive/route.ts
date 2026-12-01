@@ -1,15 +1,31 @@
 import { NextResponse } from 'next/server';
 import { requireAdmin } from '@/lib/auth';
-import { archiveDashboard, executeArchive, previewArchive } from '@/lib/archive';
+import { archiveDashboard, executeArchive, inspectArchiveRun, previewArchive } from '@/lib/archive';
 import { repairArchivePlaceholder, requestArchiveRestore } from '@/lib/archive-restore';
 import { errorResponse } from '@/lib/route-helpers';
+import { archiveRunLocks } from '@/lib/queries';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
-export async function GET() {
+export async function GET(request: Request) {
   try {
     await requireAdmin();
+    const params = new URL(request.url).searchParams;
+    const inspect = params.get('inspect');
+    if (inspect !== null) {
+      if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(inspect)) {
+        return NextResponse.json({ error: 'bad_request' }, { status: 400 });
+      }
+      const result = await inspectArchiveRun(inspect);
+      return NextResponse.json(result, {
+        status: result.ok ? 200 : result.reason === 'not_found' ? 404 : 409,
+        headers: { 'Cache-Control': 'no-store' },
+      });
+    }
+    if (params.get('locks') === '1') {
+      return NextResponse.json({ locks: archiveRunLocks() }, { headers: { 'Cache-Control': 'no-store' } });
+    }
     const response = NextResponse.json(await archiveDashboard());
     response.headers.set('Cache-Control', 'no-store');
     return response;

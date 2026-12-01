@@ -55,6 +55,8 @@ export async function register() {
     if (check.level === 'warn') {
       console.warn(`\n*** SECURITY WARNING: ${check.message} ***\n`);
     }
+    // Build workers must not recover or run jobs against a mounted database.
+    if (process.env.NEXT_PHASE === 'phase-production-build') return;
     const { startScheduler } = await import('./lib/scheduler');
     startScheduler();
   }

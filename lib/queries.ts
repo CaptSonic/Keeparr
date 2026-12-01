@@ -3067,9 +3067,18 @@ export function getArchiveRun(id: string): ArchiveRunRow | null {
 export function claimArchiveRun(id: string): boolean {
   return (
     getDb()
-      .prepare(`UPDATE archive_runs SET status = 'executing' WHERE id = ? AND status = 'previewed'`)
+      .prepare(`UPDATE archive_runs SET status = 'executing' WHERE id = ? AND status = 'previewed'
+        AND NOT EXISTS (SELECT 1 FROM archive_runs AS other
+          WHERE other.id <> archive_runs.id AND other.status IN ('executing', 'needs_review')
+            AND (other.rating_key = archive_runs.rating_key OR
+              (other.instance_id = archive_runs.instance_id AND other.arr_id = archive_runs.arr_id)))`)
       .run(id).changes > 0
   );
+}
+
+export function recordArchiveProgress(id: string, result: unknown): void {
+  getDb().prepare(`UPDATE archive_runs SET result_json = ? WHERE id = ? AND status = 'executing'`)
+    .run(JSON.stringify(result), id);
 }
 
 export function finishArchiveRun(id: string, status: string, result: unknown): void {
@@ -3086,6 +3095,24 @@ export function recentArchiveRuns(limit = 50): ArchiveRunRow[] {
       .prepare('SELECT * FROM archive_runs ORDER BY created_at DESC, id DESC LIMIT ?')
       .all(limit) as ArchiveRunDbRow[]
   ).map(mapArchiveRun);
+}
+
+/** Locks are operational state, not limited by the audit history window. */
+export function archiveRunLocks(): ArchiveRunRow[] {
+  return (getDb().prepare(`SELECT * FROM archive_runs
+    WHERE status IN ('executing', 'needs_review') ORDER BY created_at DESC, id DESC`)
+    .all() as ArchiveRunDbRow[]).map(mapArchiveRun);
+}
+
+/** Called at process startup, before jobs begin. Preserve all valid phase evidence. */
+export function markInterruptedArchiveRuns(): number {
+  return getDb().prepare(`UPDATE archive_runs SET status = 'needs_review',
+    result_json = json_set(
+      CASE WHEN json_valid(result_json) THEN
+        CASE WHEN json_type(result_json) = 'object' THEN result_json ELSE '{}' END
+      ELSE '{}' END,
+      '$.reason', 'archive_interrupted', '$.interruptedAt', ?)
+    WHERE status = 'executing'`).run(now()).changes;
 }
 
 export type ArchiveEpisodeStatus =

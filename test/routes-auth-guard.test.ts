@@ -16,7 +16,7 @@ vi.mock('next/headers', () => ({
 }));
 
 import { __setTestDbToMemory, __closeDb } from '@/lib/db';
-import { upsertUser } from '@/lib/queries';
+import { createArchiveRun, upsertUser } from '@/lib/queries';
 import { setSessionCookie } from '@/lib/auth';
 
 // The previously untested route modules. Every /api/ route must guard ITSELF:
@@ -150,6 +150,28 @@ describe('admin routes reject anonymous AND non-admin requests', () => {
       expect((await handler(req(method))).status).toBe(403);
     });
   }
+});
+
+describe('archive lock listing', () => {
+  it('requires an admin and lists local locks without contacting external services', async () => {
+    const request = new Request('http://localhost/api/admin/archive?locks=1');
+    expect((await adminArchiveGet(request)).status).toBe(401);
+    await loginAs('member');
+    expect((await adminArchiveGet(request)).status).toBe(403);
+    await loginAs('admin', true);
+    createArchiveRun({ id: 'locked', ratingKey: 'show', requestedBy: 'admin', releaseMode: 'archive_existing',
+      status: 'needs_review', instanceId: 's1', arrId: 7, planHash: null, preview: {} });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    try {
+      const response = await adminArchiveGet(request);
+      expect(response.status).toBe(200);
+      expect(response.headers.get('cache-control')).toBe('no-store');
+      expect(await response.json()).toMatchObject({ locks: [{ id: 'locked', status: 'needs_review' }] });
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      fetchSpy.mockRestore();
+    }
+  });
 });
 
 describe('logout revokes this device', () => {
