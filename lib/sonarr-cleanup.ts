@@ -1,5 +1,5 @@
 import { getDb } from './db';
-import { getSonarrInstances } from './settings';
+import { getSiloProtection, getSonarrInstances } from './settings';
 import { logEvent } from './queries';
 import { deleteSonarrSeries, findSonarrSeriesByTvdbId, listSonarrSeries, type SonarrSeries } from './arr';
 
@@ -33,6 +33,8 @@ interface CleanupRow {
 
 /** Fresh successful reads only; network/shape errors never mean absence. */
 export async function cleanupSonarrHandoffs(report: { errors: number } = { errors: 0 }): Promise<number> {
+  // Follow-up deletes have no shared-file playback gate yet. Preserve their journal.
+  if (getSiloProtection().enabled) return 0;
   const db = getDb();
   const rows = db.prepare('SELECT * FROM maintainerr_sonarr_cleanup').all() as CleanupRow[];
   const instances = getSonarrInstances();
@@ -84,7 +86,7 @@ export async function cleanupSonarrHandoffs(report: { errors: number } = { error
       // Network reads yield control: re-check protection and source immediately before writing.
       if ((await findSonarrSeriesByTvdbId(source, Number(row.tvdb_id))).length > 0) continue;
       const current = getSonarrInstances();
-      if (!pending(row) || kept(row) || !current.some((inst) => inst.id === target.id && inst.url === target.url &&
+      if (getSiloProtection().enabled || !pending(row) || kept(row) || !current.some((inst) => inst.id === target.id && inst.url === target.url &&
           inst.deleteAfterSourceId === source.id) ||
           !current.some((inst) => inst.id === source.id && inst.url === source.url && !inst.deleteAfterSourceId)) continue;
       await deleteSonarrSeries(target, matches[0].id);

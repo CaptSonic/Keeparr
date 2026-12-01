@@ -34,6 +34,7 @@ import {
   getMaintainerrApprovedReadds,
   getMaintainerrManagedItems,
   getMediaServerType,
+  getSiloProtection,
   getPlexBaseUrl,
   getServerToken,
   isMaintainerrReaddApproved,
@@ -45,6 +46,7 @@ import type { MaintainerrHistoryEvent } from './types';
 import { getReclaimSignalReadiness } from './reclaim-readiness';
 import { getBackend } from './mediaserver';
 import { activePlaybackTitles } from './watch-source';
+import { siloPlaybackProtection } from './silo';
 import { pendingMemberships, journalMemberships, clearPendingMembership, type PendingMembership } from './maintainerr-journal';
 import { plexCollectionHasMember } from './plex';
 import { reportJobProgress, finishJobProgress } from './job-progress';
@@ -420,7 +422,8 @@ export interface MaintainerrPreview {
   };
   generatedAt: number;
   paused: boolean;
-  pauseReason: 'not_configured' | 'inventory_unavailable' | null;
+  pauseReason: 'not_configured' | 'inventory_unavailable' | 'silo_unverifiable' | 'silo_preview_only' | null;
+  previewOnly?: boolean;
   watchReady: boolean;
   watchAgeDays: number;
   observationDays: number;
@@ -680,24 +683,43 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
     throw new Error('Select exactly one Maintainerr collection per media library; a selected collection is missing or shares a library.');
   }
   const watchReady = getReclaimSignalReadiness().watch;
+  const siloEnabled = getSiloProtection().enabled;
+  const silo = await siloPlaybackProtection(generatedAt - Math.max(config.watchAgeDays,
+    config.automaticRules.movie.globalDays, config.automaticRules.show.globalDays,
+    config.automaticRules.movie.requesterDays, config.automaticRules.show.requesterDays) * 86400).catch(() => null);
+  const siloActive = silo?.active ?? new Set<string>();
+  const siloLatest = silo?.latest ?? new Map<string, number>();
+  const siloReason = (ratingKey: string) => siloActive.has(ratingKey) ? 'silo_active_playback' : 'silo_recent_playback';
   // A cached history cannot prove that nobody started watching since its sync.
   // A failed live check aborts planning before membership/ownership writes.
-  const activeTitles = watchReady ? await activePlaybackTitles() : new Set<string>();
+  const plexActive = watchReady ? await activePlaybackTitles().catch((error: unknown) => {
+    if (!siloEnabled) throw error;
+    return null;
+  }) : new Set<string>();
+  const activeTitles = new Set(plexActive ?? []);
+  for (const id of siloActive) activeTitles.add(id);
   const archiveExclusions = maintainerrArchiveExclusions();
   const returning = returningSeriesIds();
-  const automaticRuleMatches = watchReady
+  const baseAutomaticMatches = watchReady
     ? maintainerrAutomaticRuleMatches(generatedAt, config.automaticRules, config.watchAgeDays).filter((item) =>
-        !activeTitles.has(item.rating_key) &&
+        !plexActive?.has(item.rating_key) &&
         selectedLibraries.has(`${item.library_kind}\0${item.section_id}`) &&
         (!archiveExclusions.has(item.rating_key) || returning.has(item.rating_key))
       )
     : [];
+  const automaticRuleMatches = baseAutomaticMatches.filter((item) => !siloActive.has(item.rating_key) &&
+    !silo?.unidentifiable.has(item.rating_key) &&
+    (siloLatest.get(item.rating_key) ?? 0) <= generatedAt - (item.rule === 'global_unwatched_540d'
+      ? config.automaticRules[item.library_kind].globalDays : config.automaticRules[item.library_kind].requesterDays) * 86400);
+  const allowedAutomaticIds = new Set(automaticRuleMatches.map((item) => item.rating_key));
+  const siloBlockedAutomaticIds = new Set(baseAutomaticMatches.filter((item) => !allowedAutomaticIds.has(item.rating_key))
+    .map((item) => item.rating_key));
   const automaticMatches = automaticRuleMatches.map((item) => ({
     ratingKey: item.rating_key,
     rule: item.rule,
   }));
   const trackedCandidates = maintainerrCandidates(
-    automaticRuleMatches,
+    baseAutomaticMatches,
     archiveExclusions,
     config.automaticRules,
     generatedAt
@@ -786,16 +808,18 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
   const inventoryIds = new Set(inventory.items.map((item) => item.ratingKey));
   const liveAutomaticMatches = automaticMatches.filter((item) => inventoryIds.has(item.ratingKey));
   const latest = latestWatchedAtByItem();
+  for (const [id, at] of siloLatest) latest.set(id, Math.max(at, latest.get(id) ?? 0));
   for (const id of activeTitles) latest.set(id, generatedAt);
   const cutoff = generatedAt - config.watchAgeDays * 86400;
   const ratingProtected = protectedMovieRatings(config.ratingProtection ?? defaultRatingProtection(), getRadarrInstances().map((instance) => instance.id));
   const eligibleBeforeCollection = inventory.items.filter((item) => {
+    if (silo?.unidentifiable.has(item.ratingKey)) return false;
     if (archiveExclusions.has(item.ratingKey)) return false;
     const watchedAt = latest.get(item.ratingKey);
     if (watchedAt != null && watchedAt > cutoff) return false;
     const explicitEligible = item.explicitRelease &&
       (watchedAt == null || watchedAt <= cutoff);
-    const automaticEligible = item.dueAt !== null && item.dueAt <= generatedAt;
+    const automaticEligible = !siloBlockedAutomaticIds.has(item.ratingKey) && item.dueAt !== null && item.dueAt <= generatedAt;
     return watchReady && (explicitEligible || (automaticEligible && !ratingProtected.has(item.ratingKey)));
   });
   const collectionBlocked = new Set<string>();
@@ -874,8 +898,9 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
     }
   }
 
-  const paused = !inventory.inventoryReady;
-  const pauseReason = paused ? 'inventory_unavailable' : null;
+  const unavailable = siloEnabled && (!silo || !plexActive);
+  const paused = !inventory.inventoryReady || unavailable;
+  const pauseReason = unavailable ? 'silo_unverifiable' : !inventory.inventoryReady ? 'inventory_unavailable' : null;
   const items: MaintainerrPreviewItem[] = [];
   const candidateById = new Map(candidates.items.map((item) => [item.ratingKey, item]));
   const targetByLibrary = new Map(
@@ -896,7 +921,7 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
     const lastWatched = latest.get(item.ratingKey) ?? null;
     const explicitEligible = item.explicitRelease &&
       (lastWatched === null || lastWatched <= cutoff);
-    const automaticEligible = item.dueAt !== null && item.dueAt <= generatedAt;
+    const automaticEligible = !siloBlockedAutomaticIds.has(item.ratingKey) && item.dueAt !== null && item.dueAt <= generatedAt;
     const maturedRules = item.automaticRules.filter((rule) =>
       (item.automaticDueAt[rule] ?? Number.POSITIVE_INFINITY) <= generatedAt
     );
@@ -915,7 +940,7 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
       reason = 'outside_selected_library';
     } else if (paused) {
       status = 'paused';
-      reason = 'inventory_unavailable';
+      reason = pauseReason ?? 'inventory_unavailable';
     } else if (current && !managed) {
       status = 'manual';
       reason = 'existing_foreign_member';
@@ -941,12 +966,16 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
     } else if (!inventoryIds.has(item.ratingKey)) {
       status = 'missing';
       reason = 'missing_from_media_server';
+    } else if (silo?.unidentifiable.has(item.ratingKey)) {
+      status = 'paused';
+      reason = 'silo_unverifiable';
     } else if (!watchReady) {
       status = 'paused';
       reason = 'watch_cache_untrusted';
-    } else if (lastWatched !== null && lastWatched > cutoff) {
+    } else if ((lastWatched !== null && lastWatched > cutoff) || (!explicitEligible && siloBlockedAutomaticIds.has(item.ratingKey))) {
       status = 'blocked_recent';
-      reason = 'watched_too_recently';
+      reason = siloActive.has(item.ratingKey) || siloBlockedAutomaticIds.has(item.ratingKey) || (siloLatest.get(item.ratingKey) ?? 0) > cutoff
+        ? siloReason(item.ratingKey) : 'watched_too_recently';
     } else if (!explicitEligible && collectionBlocked.has(item.ratingKey)) {
       status = 'blocked_collection';
       reason = 'plex_collection_protected';
@@ -1041,7 +1070,7 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
             ? 'remove'
             : 'manual',
         reason: paused
-          ? 'inventory_unavailable'
+          ? pauseReason ?? 'inventory_unavailable'
           : current && (managed || archiveExclusions.has(ratingKey))
             ? archiveExclusions.has(ratingKey)
               ? 'sonarr_archive_workflow'
@@ -1064,7 +1093,7 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
     ])
   ) as Record<MaintainerrPreviewStatus, number>;
   const hash = planHash(targets, config.url);
-  const massBlocked = config.requireMassApproval !== false && !paused && isMassChange(targets);
+  const massBlocked = config.requireMassApproval !== false && !paused && !siloEnabled && isMassChange(targets);
   const massApproved = massBlocked && getMaintainerrApprovedPlanHash() === hash;
   const preview: MaintainerrPreview = {
     pendingWrites: pending.length,
@@ -1074,7 +1103,8 @@ async function buildMaintainerrPlan(): Promise<MaintainerrPlan> {
     diagnostics,
     generatedAt,
     paused,
-    pauseReason,
+    pauseReason: pauseReason ?? (siloEnabled ? 'silo_preview_only' : null),
+    previewOnly: siloEnabled,
     watchReady,
     watchAgeDays: config.watchAgeDays,
     observationDays: config.observationDays,
@@ -1170,7 +1200,7 @@ export async function approveCurrentMaintainerrPlan(expectedPlanHash: string): P
   const plan = await buildMaintainerrPlan();
   const { preview } = plan;
   if (preview.planHash !== expectedPlanHash) throw new Error('Maintainerr mass approval is stale.');
-  if (!preview.massBlocked) throw new Error('Maintainerr plan is not mass-blocked.');
+  if (!preview.massBlocked || getSiloProtection().enabled) throw new Error('Maintainerr plan is not mass-blocked.');
   approveMaintainerrPlan(preview.planHash);
   recordMaintainerrHistory({
     eventType: 'mass_approved', action: 'approve', reason: 'mass_change',
@@ -1198,6 +1228,7 @@ export async function approveCurrentMaintainerrReadds(
   previewCaches.delete(getDb());
   const plan = await buildMaintainerrPlan();
   const { preview } = plan;
+  if (preview.previewOnly || getSiloProtection().enabled) throw new Error('Maintainerr re-add is not currently blocked.');
   const unique = new Map(members.map((member) => [JSON.stringify([member.collectionId, member.ratingKey]), member]));
   const items = [...unique.values()].map(({ collectionId, ratingKey }) => {
     const item = preview.items.find((row) => row.collectionId === collectionId &&
@@ -1329,6 +1360,7 @@ export async function adoptMaintainerrMembers(members: PendingMembershipSummary[
 
 async function executeMaintainerr(selection?: MaintainerrSelection): Promise<JobResult> {
   previewCaches.delete(getDb());
+  if (getSiloProtection().enabled) return { result: 0, message: 'Maintainerr hand-off paused: shared Silo files are preview-only.' };
   const config = getMaintainerrConfig();
   if (config.url) await reconcilePendingMemberships(config.url);
   const managedState = getMaintainerrManagedItems();
@@ -1336,6 +1368,7 @@ async function executeMaintainerr(selection?: MaintainerrSelection): Promise<Job
     return { result: 0, message: 'Maintainerr hand-off is not configured.' };
   }
   const { preview, targets, automaticMatches } = await buildMaintainerrPlan();
+  if (getSiloProtection().enabled) return { result: 0, message: 'Maintainerr hand-off paused: shared Silo files are preview-only.' };
 
   // An unavailable live inventory is uncertainty, not evidence that every title
   // disappeared. Freeze both membership and ownership state so a transient media-
@@ -1458,6 +1491,7 @@ async function executeMaintainerr(selection?: MaintainerrSelection): Promise<Job
   for (const target of targets) {
     const remove = [...target.remove];
     for (let offset = 0; offset < remove.length; offset += MEMBERSHIP_BATCH_SIZE) {
+      if (getSiloProtection().enabled) throw new Error('Maintainerr hand-off stopped: shared Silo files are preview-only.');
       const batch = remove.slice(offset, offset + MEMBERSHIP_BATCH_SIZE);
       journalMemberships(config.url, target.collection.id, batch, 'remove', preview.planHash);
       progress('Removing memberships; waiting for acknowledgement', 'Mitgliedschaften entfernen; auf Bestätigung warten');
@@ -1499,6 +1533,7 @@ async function executeMaintainerr(selection?: MaintainerrSelection): Promise<Job
   for (const target of targets) {
     const add = [...target.add];
     for (let offset = 0; offset < add.length; offset += MEMBERSHIP_BATCH_SIZE) {
+      if (getSiloProtection().enabled) throw new Error('Maintainerr hand-off stopped: shared Silo files are preview-only.');
       const batch = add.slice(offset, offset + MEMBERSHIP_BATCH_SIZE);
       journalMemberships(config.url, target.collection.id, batch, 'add', preview.planHash);
       progress('Adding memberships; waiting for acknowledgement', 'Mitgliedschaften hinzufügen; auf Bestätigung warten');

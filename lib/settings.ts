@@ -26,6 +26,7 @@ const SECRET_KEYS = new Set([
   'emby_admin_token',
   'tautulli_api_key',
   'tracearr_api_key',
+  'silo_api_key',
   'seerr_api_key',
   'api_key',
   // Whole JSON blob encrypted at rest (each instance holds an apiKey).
@@ -133,6 +134,12 @@ export const getPlexWatchSource = (): 'tautulli' | 'tracearr' =>
 export const getTracearrUrl = () => readSetting('tracearr_url');
 export const getTracearrKey = () => readSetting('tracearr_api_key');
 export const getTracearrServerId = () => readSetting('tracearr_server_id');
+export const getSiloProtection = () => ({
+  enabled: readSetting('silo_protection_enabled') === '1',
+  url: readSetting('silo_url') ?? '',
+  apiKey: readSetting('silo_api_key') ?? '',
+  tracearrServerId: readSetting('silo_tracearr_server_id') ?? '',
+});
 export const isTracearrConfigured = () =>
   !!getTracearrUrl() && !!getTracearrKey() && !!getTracearrServerId();
 

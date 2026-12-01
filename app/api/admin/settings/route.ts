@@ -3,6 +3,7 @@ import { mergeRatingProtection } from '@/lib/rating-protection';
 import { mergeMaintainerrRules } from '@/lib/maintainerr-rules';
 import { requireAdmin } from '@/lib/auth';
 import { errorResponse } from '@/lib/route-helpers';
+import { normalizeSiloUrl } from '@/lib/silo';
 import {
   getPlexBaseUrl,
   getMachineId,
@@ -21,6 +22,7 @@ import {
   getTracearrUrl,
   getTracearrKey,
   getTracearrServerId,
+  getSiloProtection,
   isTracearrConfigured,
   isApiKeyConfigured,
   isAutomationBridgeEnabled,
@@ -121,6 +123,10 @@ export async function GET() {
         configured: isTautulliConfigured(),
       },
       plexWatchSource: getPlexWatchSource(),
+      silo: (() => {
+        const { enabled, url, apiKey, tracearrServerId } = getSiloProtection();
+        return { enabled, url, hasKey: !!apiKey, tracearrServerId };
+      })(),
       tracearr: {
         url: getTracearrUrl(),
         serverId: getTracearrServerId(),
@@ -165,6 +171,7 @@ interface PutBody {
   };
   tautulli?: { url: string; apiKey?: string };
   plexWatchSource?: 'tautulli' | 'tracearr';
+  silo?: { enabled: boolean; url: string; apiKey?: string; tracearrServerId?: string };
   tracearr?: { url: string; apiKey?: string; serverId?: string };
   seerr?: { url: string; apiKey?: string };
   sonarrInstances?: IncomingInstance[];
@@ -231,6 +238,28 @@ export async function PUT(req: Request) {
         (body.tracearr.serverId !== undefined && (typeof body.tracearr.serverId !== 'string' ||
           (body.tracearr.serverId !== '' && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.tracearr.serverId)))))) {
       return NextResponse.json({ error: 'invalid_tracearr_settings' }, { status: 400 });
+    }
+    let siloUrl = '';
+    if (body.silo !== undefined) {
+      const silo = body.silo;
+      try {
+        if (!silo || typeof silo.enabled !== 'boolean' || typeof silo.url !== 'string' ||
+            (silo.apiKey !== undefined && (typeof silo.apiKey !== 'string' || /[\r\n]/.test(silo.apiKey))) ||
+            (silo.tracearrServerId !== undefined && (typeof silo.tracearrServerId !== 'string' ||
+              (silo.tracearrServerId !== '' && !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(silo.tracearrServerId))))) throw new Error();
+        siloUrl = silo.url.trim() ? normalizeSiloUrl(silo.url) : '';
+        const saved = getSiloProtection();
+        if (silo.enabled && (!siloUrl || !(silo.apiKey?.trim() || (saved.url === siloUrl && saved.apiKey)))) throw new Error();
+      } catch {
+        return NextResponse.json({ error: 'invalid_silo_settings' }, { status: 400 });
+      }
+    }
+    if (body.silo) {
+      const saved = getSiloProtection();
+      if (body.silo.apiKey?.trim() || saved.url !== siloUrl) writeSetting('silo_api_key', body.silo.apiKey?.trim() ?? '');
+      writeSetting('silo_url', siloUrl);
+      writeSetting('silo_protection_enabled', body.silo.enabled ? '1' : '0');
+      if (body.silo.tracearrServerId !== undefined) writeSetting('silo_tracearr_server_id', body.silo.tracearrServerId);
     }
     if (body.plexWatchSource !== undefined) writeSetting('plex_watch_source', body.plexWatchSource);
     if (body.tracearr) {

@@ -3,6 +3,9 @@ import type { MaintainerrAutomaticRules } from './maintainerr-rules';
 import type { MaintainerrPreviewItem } from './maintainerr';
 
 const reasons: Record<string, [string, string]> = {
+  silo_active_playback: ['Playing or paused in Silo', 'Läuft gerade in Silo oder ist dort pausiert'],
+  silo_recent_playback: ['Recently played in Silo', 'Kürzlich in Silo angesehen'],
+  silo_unverifiable: ['Silo playback could not be verified', 'Silo-Wiedergabe nicht sicher prüfbar'],
   rating_protected: ['Protected by IMDb/TMDB rating', 'Durch IMDb-/TMDB-Bewertung geschützt'],
   never_watched: ['Never watched', 'Noch nie angesehen'],
   watch_age_met: ['Watch-age threshold met', 'Watch-Alter erreicht'],

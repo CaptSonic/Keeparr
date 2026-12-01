@@ -12,7 +12,7 @@ import {
   upsertMediaBatch,
   type UpsertMediaInput,
 } from './queries';
-import { setArchivePlaceholderConfig, setSonarrInstances } from './settings';
+import { setArchivePlaceholderConfig, setSonarrInstances, writeSetting } from './settings';
 
 const item: UpsertMediaInput = {
   ratingKey: 'show',
@@ -47,6 +47,44 @@ beforeEach(() => {
 afterAll(() => __closeDb());
 
 describe('Sonarr archive workflow', () => {
+  it.each(['active', 'offline'] as const)('blocks deletion on a late Silo check: %s', async (outcome) => {
+    writeSetting('silo_protection_enabled', '1');
+    writeSetting('silo_url', 'http://silo');
+    writeSetting('silo_api_key', 'key');
+    writeSetting('tautulli_url', 'http://tautulli');
+    writeSetting('tautulli_api_key', 'key');
+    const page = (items: unknown[]) => json({ items, page: { has_more: false } });
+    const series = { id: 7, title: 'Show', tvdbId: 123, seasons: [{ seasonNumber: 1 }] };
+    let updated = false;
+    const fetchMock = vi.fn(async (input: string, init?: RequestInit) => {
+      const url = new URL(input);
+      if (url.hostname === 'tautulli') return json({ response: { result: 'success', data: { sessions: [] } } });
+      if (url.hostname === 'silo') {
+        if (url.pathname.endsWith('/capabilities')) return json({ state: 'available', available: true, allowed: true });
+        if (url.pathname.endsWith('/playback-history')) return page([]);
+        if (url.pathname.endsWith('/sessions')) return !updated ? page([]) : outcome === 'offline' ? json({}, 503)
+          : page([{ media_type: 'episode', media_item_id: 'episode-1', is_paused: true }]);
+        if (url.pathname.endsWith('/catalog/items')) return page(url.searchParams.get('content_ids') === 'episode-1'
+          ? [{ content_id: 'episode-1', type: 'episode', series_id: 'series-1' }]
+          : [{ content_id: 'series-1', type: 'series', tvdb_id: '123' }]);
+      }
+      if (init?.method === 'PUT') { updated = true; return json({}); }
+      if (url.pathname.endsWith('/series')) return json([series]);
+      if (url.pathname.endsWith('/series/7')) return json(series);
+      if (url.pathname.endsWith('/episodefile')) return json([{ id: 11, size: 300 }]);
+      if (url.pathname.endsWith('/episode')) return json([{ id: 101, episodeFileId: 11, seasonNumber: 1, episodeNumber: 1, hasFile: true }]);
+      if (url.pathname.endsWith('/queue')) return json({ records: [] });
+      return json({}, 404);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+    const preview = await previewArchive('show', 'admin');
+    expect(preview.ready).toBe(true);
+    expect(await executeArchive(preview.runId!, 'admin')).toMatchObject({ ok: false,
+      reason: outcome === 'active' ? 'silo_active_playback' : 'silo_unverifiable' });
+    expect(updated).toBe(true);
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'DELETE')).toBe(false);
+  });
+
   it('lets a remove_title decision veto archive_existing', async () => {
     addDelete('other', 'show', 'remove_title');
     const fetchMock = vi.fn();

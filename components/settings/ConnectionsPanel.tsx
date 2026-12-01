@@ -290,6 +290,11 @@ export default function ConnectionsPanel() {
   const [watchSource, setWatchSource] = useState<'tautulli' | 'tracearr'>('tautulli');
   const [tracearr, setTracearr] = useState<Parts>({ ssl: false, host: '', port: '', base: '' });
   const [tracearrKey, setTracearrKey] = useState('');
+  const [silo, setSilo] = useState<Parts>({ ssl: false, host: '', port: '', base: '' });
+  const [siloEnabled, setSiloEnabled] = useState(false);
+  const [siloKey, setSiloKey] = useState('');
+  const [siloHasKey, setSiloHasKey] = useState(false);
+  const [siloTracearrId, setSiloTracearrId] = useState('');
   const [tracearrHasKey, setTracearrHasKey] = useState(false);
   const [tracearrServerId, setTracearrServerId] = useState('');
   const [tracearrServers, setTracearrServers] = useState<{ id: string; name: string; status: string; historical: boolean }[]>([]);
@@ -338,6 +343,10 @@ export default function ConnectionsPanel() {
     setTracearr(parseUrl(d.tracearr?.url));
     setTracearrHasKey(!!d.tracearr?.hasKey);
     setTracearrServerId(d.tracearr?.serverId ?? '');
+    setSilo(parseUrl(d.silo?.url));
+    setSiloEnabled(!!d.silo?.enabled);
+    setSiloHasKey(!!d.silo?.hasKey);
+    setSiloTracearrId(d.silo?.tracearrServerId ?? '');
     setSeerr(parseUrl(d.seerr.url));
     setSeerrConfigured(!!d.seerr.configured);
     const toRows = (arr: { id: string; name: string; url: string; hasKey: boolean; deleteAfterSourceId?: string }[]) =>
@@ -502,7 +511,7 @@ export default function ConnectionsPanel() {
     }
   }
 
-  async function testConn(service: 'plex' | 'tautulli' | 'tracearr' | 'seerr' | 'maintainerr') {
+  async function testConn(service: 'plex' | 'tautulli' | 'tracearr' | 'seerr' | 'maintainerr' | 'silo') {
     const url =
       service === 'plex'
         ? buildUrl(plex)
@@ -511,12 +520,12 @@ export default function ConnectionsPanel() {
           : service === 'seerr'
             ? buildUrl(seerr)
             : buildUrl(maintainerr);
-    const apiKey = service === 'tracearr' ? tracearrKey : service === 'tautulli' ? tautKey : service === 'seerr' ? seerrKey : undefined;
+    const apiKey = service === 'silo' ? siloKey : service === 'tracearr' ? tracearrKey : service === 'tautulli' ? tautKey : service === 'seerr' ? seerrKey : undefined;
     setTest((m) => ({ ...m, [service]: de ? 'Wird getestet…' : 'Testing…' }));
     const r = await fetch('/api/admin/test-connection', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ service, url: service === 'tracearr' ? buildUrl(tracearr) : url, apiKey }),
+      body: JSON.stringify({ service, url: service === 'silo' ? buildUrl(silo) : service === 'tracearr' ? buildUrl(tracearr) : url, apiKey }),
     }).then((x) => x.json());
     setTest((m) => ({
       ...m,
@@ -582,6 +591,7 @@ export default function ConnectionsPanel() {
           tautulli: { url: buildUrl(taut), apiKey: tautKey || undefined },
           plexWatchSource: watchSource,
           tracearr: { url: buildUrl(tracearr), apiKey: tracearrKey || undefined, serverId: tracearrServerId },
+          silo: { enabled: siloEnabled, url: buildUrl(silo), apiKey: siloKey || undefined, tracearrServerId: siloTracearrId.trim() },
           seerr: { url: buildUrl(seerr), apiKey: seerrKey || undefined },
           sonarrInstances: toInstancesBody(sonarr),
           radarrInstances: toInstancesBody(radarr),
@@ -605,6 +615,7 @@ export default function ConnectionsPanel() {
       // inputs so the admin can just hit Save again instead of re-typing them.
       setTautKey('');
       setTracearrKey('');
+      setSiloKey('');
       setSeerrKey('');
       setMsg(de ? 'Gespeichert.' : 'Saved.');
       await load();
@@ -894,6 +905,27 @@ export default function ConnectionsPanel() {
         <p className="mt-2 text-xs text-slate-500">{de
           ? 'Tracearr kann mehrere Server überwachen. Hier exakt den in Keeparr verbundenen Plex-Server wählen: Medien-IDs sind nur innerhalb eines Servers eindeutig. Keeparr verwaltet weiterhin einen Medienserver pro Installation.'
           : 'Tracearr can monitor multiple servers. Select exactly the Plex server connected to Keeparr: media IDs are only unique within a server. Keeparr still manages one media server per installation.'}</p>
+      </Card>}
+
+      {serverType === 'plex' && <Card title={de ? 'Silo (gemeinsamer Medienbestand)' : 'Silo (shared media files)'}>
+        <label className="mb-3 flex items-center gap-2 text-sm">
+          <input type="checkbox" checked={siloEnabled} onChange={(e) => setSiloEnabled(e.target.checked)} />
+          {de ? 'Direkten Silo-Wiedergabeschutz aktivieren' : 'Enable direct Silo playback protection'}
+        </label>
+        <ServiceFields parts={silo} setParts={setSilo} showBase />
+        <label className="mt-3 block text-sm">{de ? 'Silo-API-Schlüssel' : 'Silo API key'} ({siloHasKey ? (de ? 'gespeichert' : 'saved') : 'admin:monitor:read'})
+          <input className={`${inputCls} mt-1 max-w-md`} type="password" value={siloKey} onChange={(e) => setSiloKey(e.target.value)} />
+        </label>
+        <label className="mt-3 block text-sm">{de ? 'Silo-Server-ID in Tracearr (optional)' : 'Silo server ID in Tracearr (optional)'}
+          <input className={`${inputCls} mt-1 max-w-md`} value={siloTracearrId} onChange={(e) => setSiloTracearrId(e.target.value)} />
+        </label>
+        <div className="mt-3 flex items-center gap-2">
+          <button type="button" className={btnGhost} onClick={() => void testConn('silo')}>{de ? 'Silo testen' : 'Test Silo'}</button>
+          {test.silo && <span role="status" className="text-sm text-slate-400">{test.silo}</span>}
+        </div>
+        <p className="mt-2 text-xs text-slate-400">{de
+          ? 'Nur lesend. Bei aktiviertem Schutz bleibt Maintainerr im Dry-Run. Bereits in Maintainerr eingereihte Titel werden dadurch nicht aus der Sammlung entfernt.'
+          : 'Read-only. While enabled, Maintainerr is preview-only. This does not withdraw entries already queued in Maintainerr.'}</p>
       </Card>}
 
       {/* Tautulli is a Plex watch-history source. Jellyfin/Emby have native

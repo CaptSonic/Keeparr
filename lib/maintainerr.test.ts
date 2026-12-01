@@ -241,6 +241,32 @@ afterEach(() => {
 afterAll(() => __closeDb());
 
 describe('Maintainerr safe hand-off', () => {
+  it.each(['recent', 'offline'] as const)('shows shared Silo protection in the dry run without writing: %s', async (outcome) => {
+    requesterReleasedMedia();
+    writeSetting('silo_protection_enabled', '1');
+    writeSetting('silo_url', 'http://silo');
+    writeSetting('silo_api_key', 'key');
+    const remote = mockMaintainerr();
+    const fetch = remote.fetchMock.getMockImplementation()!;
+    const page = (items: unknown[]) => json({ items, page: { has_more: false } });
+    remote.fetchMock.mockImplementation(async (input, init) => {
+      const url = new URL(String(input));
+      if (url.hostname !== 'silo') return fetch(input, init);
+      if (outcome === 'offline') return json({}, 503);
+      if (url.pathname.endsWith('/capabilities')) return json({ state: 'available', allowed: true, available: true });
+      if (url.pathname.endsWith('/sessions')) return page([]);
+      if (url.pathname.endsWith('/playback-history')) return page([{ media_type: 'movie', media_item_id: 'silo-movie', ended_at: new Date(BASE * 1000).toISOString() }]);
+      return page([{ content_id: 'silo-movie', type: 'movie', tmdb_id: '3' }]);
+    });
+    const preview = await previewMaintainerr();
+    expect(preview.previewOnly).toBe(true);
+    expect(preview.items.find((item) => item.ratingKey === 'requester-movie')).toMatchObject(outcome === 'recent'
+      ? { status: 'blocked_recent', reason: 'silo_recent_playback' }
+      : { status: 'paused', reason: 'silo_unverifiable' });
+    expect(await syncMaintainerr()).toMatchObject({ result: 0 });
+    expect(remote.writes).toEqual([]);
+  });
+
   it('reads the current journal locally even when Maintainerr is unreachable', async () => {
     releasedMedia();
     const fetchMock = vi.fn().mockRejectedValue(new Error('Maintainerr offline'));

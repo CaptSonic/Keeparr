@@ -80,14 +80,14 @@ async function connection() {
 }
 
 /** Fetch every cursor page before allowing the caller to replace the trusted cache. */
-async function pages(base: string, key: string, path: string, params: Record<string, string>): Promise<Row[]> {
+async function pages(base: string, key: string, path: string, params: Record<string, string>, report = true): Promise<Row[]> {
   const result: Row[] = [];
   const seen = new Set<string>();
   let cursor: string | null = null;
   for (let page = 0; page < 10000; page++) {
     const data = await call(base, key, path, { ...params, pageSize: '100', ...(cursor ? { cursor } : {}) });
     result.push(...rows(data));
-    reportJobProgress('watch', `Tracearr ${path}: ${page + 1} pages, ${result.length} entries`,
+    if (report) reportJobProgress('watch', `Tracearr ${path}: ${page + 1} pages, ${result.length} entries`,
       `Tracearr ${path === 'users' ? 'Benutzer' : 'Verlauf'}: ${page + 1} Seiten, ${result.length} Einträge`, result.length);
     const next = object(data.meta).nextCursor;
     if (next === null) return result;
@@ -96,6 +96,26 @@ async function pages(base: string, key: string, path: string, params: Record<str
     seen.add(cursor);
   }
   throw new Error('Tracearr history exceeds the pagination safety limit; no partial data imported.');
+}
+
+/** Additional Silo observations; never assign them to Plex user accounts. */
+export async function tracearrSiloObservations(serverId: string, since?: number) {
+  const base = getTracearrUrl();
+  const key = getTracearrKey();
+  if (!base || !key || serverId === getTracearrServerId()) throw new Error('Invalid Tracearr Silo binding.');
+  const server = rows(await call(base, key, 'servers')).find((row) => row.server_id === serverId);
+  if (server?.server_type !== 'silo' || server.historical !== false || server.status !== 'up') {
+    throw new Error('Tracearr Silo source is not live.');
+  }
+  const [live, history] = await Promise.all([
+    call(base, key, 'streams', { server_id: serverId }).then(rows),
+    since === undefined ? [] : pages(base, key, 'history', { server_id: serverId, since: new Date(since * 1000).toISOString() }, false),
+  ]);
+  return [...live.map((row) => ({ row, active: true })), ...history.map((row) => ({ row, active: false }))]
+    .map(({ row, active }) => {
+      if (row.server_id !== serverId || row.server_type !== 'silo') throw new Error('Tracearr Silo observation server mismatch.');
+      return { active, row: { ...row, media_item_id: row.rating_key, ended_at: row.stopped_at ?? row.started_at } as Row };
+    });
 }
 
 export async function tracearrWatchHistory(): Promise<WatchRow[]> {

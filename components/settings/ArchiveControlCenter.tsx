@@ -101,6 +101,14 @@ export default function ArchiveControlCenter() {
     );
   }, [load, de]);
 
+  function blockLabel(reason: string): string {
+    if (reason === 'silo_active_playback') return de ? 'Läuft gerade in Silo oder ist dort pausiert' : 'Playing or paused in Silo';
+    if (reason === 'silo_recent_playback') return de ? 'Kürzlich in Silo angesehen' : 'Recently played in Silo';
+    if (reason === 'silo_unverifiable') return de ? 'Wiedergabe nicht sicher prüfbar' : 'Playback could not be verified';
+    if (reason === 'active_playback') return de ? 'Läuft gerade in Plex oder ist dort pausiert' : 'Playing or paused in Plex';
+    return reason;
+  }
+
   async function createPreview(ratingKey: string) {
     setBusy(ratingKey);
     setError('');
@@ -114,7 +122,7 @@ export default function ArchiveControlCenter() {
       const data = (await response.json()) as Preview;
       setPreview(data);
       if (!response.ok) {
-        setError(`${de ? 'Blockiert' : 'Blocked'}: ${data.reason ?? 'unknown'}`);
+        setError(`${de ? 'Blockiert' : 'Blocked'}: ${blockLabel(data.reason ?? 'unknown')}`);
       }
     } catch {
       setError(de ? 'Vorschau fehlgeschlagen.' : 'Preview failed.');
@@ -147,7 +155,7 @@ export default function ArchiveControlCenter() {
           ? ` — ${data.message}`
           : '';
         setError(
-          `${de ? 'Ausführung blockiert/fehlgeschlagen' : 'Execution blocked/failed'}: ${reason}${detail}`
+          `${de ? 'Ausführung blockiert/fehlgeschlagen' : 'Execution blocked/failed'}: ${blockLabel(reason)}${detail}`
         );
       } else {
         setPreview(null);

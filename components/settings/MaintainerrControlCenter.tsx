@@ -200,7 +200,7 @@ export default function MaintainerrControlCenter() {
   }
 
   async function runNow() {
-    if (!data || data.snapshot || loading || running || approving) return;
+    if (!data || data.snapshot || data.previewOnly || loading || running || approving) return;
     setRunning(true);
     setError('');
     const controller = new AbortController();
@@ -242,7 +242,7 @@ export default function MaintainerrControlCenter() {
   }
 
   async function executeSelection() {
-    if (!data || data.snapshot || loading || running || approving || selected.size === 0) return;
+    if (!data || data.snapshot || data.previewOnly || loading || running || approving || selected.size === 0) return;
     const operations = data.items.filter((item) =>
       selected.has(`${item.collectionId}:${item.ratingKey}`) &&
       (item.status === 'add' || item.status === 'remove') && item.collectionId !== null
@@ -359,7 +359,7 @@ export default function MaintainerrControlCenter() {
         <div><h2 className="text-xl font-bold">{text.title}</h2><p className="mt-1 text-sm text-slate-400">{text.intro}</p></div>
         <div className="flex gap-2">
           <button type="button" onClick={load} disabled={loading || running || approving} className={btnGhost}>{loading ? text.refreshing : text.refresh}</button>
-          <button type="button" onClick={runNow} disabled={loading || running || approving || !data || data.snapshot || data.paused || (data.massBlocked && !data.massApproved)} className={btnCls}>{running ? text.running : text.run}</button>
+          <button type="button" onClick={runNow} disabled={loading || running || approving || !data || data.snapshot || data.paused || data.previewOnly || (data.massBlocked && !data.massApproved)} className={btnCls}>{running ? text.running : text.run}</button>
         </div>
       </div>
       {error && <div className="mb-4 rounded-lg border border-red-800 bg-red-950/30 p-3 text-sm text-red-300">{error}</div>}
@@ -372,7 +372,11 @@ export default function MaintainerrControlCenter() {
           ? `Gespeicherte Vorschau – keine aktuelle Freigabe.${loading ? ' Live-Prüfung läuft im Hintergrund.' : ' Live-Prüfung erneut starten, um Aktionen freizuschalten.'}`
           : `Saved preview — not a current authorization.${loading ? ' Live check is running in the background.' : ' Retry the live check to enable actions.'}`}
       </div>}
-      {data?.paused && <div className="mb-4 rounded-lg border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-300">{data.pauseReason === 'not_configured' ? text.notConfigured : text.paused}</div>}
+      {data?.paused && <div className="mb-4 rounded-lg border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-300">{data.pauseReason === 'not_configured' ? text.notConfigured : data.pauseReason === 'silo_unverifiable'
+        ? (locale === 'de' ? 'Silo-Wiedergabe nicht sicher prüfbar. Die Übergabe bleibt gesperrt.' : 'Silo playback could not be verified. Hand-off remains blocked.') : text.paused}</div>}
+      {data?.previewOnly && <p className="mb-4 text-sm text-amber-300">{locale === 'de'
+        ? 'Gemeinsame Dateien mit Silo: nur Vorschau. Bereits eingereihte Titel bleiben in Maintainerr; dessen Löschaktionen separat prüfen und pausieren.'
+        : 'Shared files with Silo: preview only. Existing Maintainerr entries remain queued; review and pause its deletion actions separately.'}</p>}
       {data && !data.paused && !data.watchReady && <div className="mb-4 rounded-lg border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-300">{text.watchWarning}</div>}
       {(pendingUnavailable || pendingWrites.length > 0) && <div className="mb-4 rounded-lg border border-amber-700 bg-amber-950/30 p-3 text-sm text-amber-300">
         {pendingUnavailable && <p>{locale === 'de'
@@ -457,7 +461,7 @@ export default function MaintainerrControlCenter() {
             ? 'Änderungen einzeln auswählen. Nicht ausgewählte Einträge werden nicht ausgeführt.'
             : 'Select individual changes. Unselected entries will not be executed.'}</span>
           <button type="button" className={btnCls}
-            disabled={loading || running || approving || !data || data.snapshot || data.paused || selected.size === 0}
+            disabled={loading || running || approving || !data || data.snapshot || data.paused || data.previewOnly || selected.size === 0}
             onClick={executeSelection}>
             {locale === 'de' ? 'Auswahl einmalig ausführen' : 'Execute selection once'} ({selected.size})
           </button>

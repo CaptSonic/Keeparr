@@ -9,11 +9,13 @@ import {
   getSonarrInstances,
   getTautulliKey,
   getTracearrKey,
+  getSiloProtection,
   getMaintainerrConfig,
 } from '@/lib/settings';
 import { logEvent } from '@/lib/queries';
 import { testTautulli } from '@/lib/tautulli';
 import { testTracearr } from '@/lib/tracearr';
+import { normalizeSiloUrl, testSilo } from '@/lib/silo';
 import { testSeerr } from '@/lib/seerr';
 import { testArr } from '@/lib/arr';
 import { testJellyfin } from '@/lib/jellyfin';
@@ -22,7 +24,7 @@ import { testMaintainerr } from '@/lib/maintainerr';
 export const runtime = 'nodejs';
 
 interface Body {
-  service: 'plex' | 'jellyfin' | 'emby' | 'tautulli' | 'tracearr' | 'seerr' | 'sonarr' | 'radarr' | 'maintainerr';
+  service: 'plex' | 'jellyfin' | 'emby' | 'tautulli' | 'tracearr' | 'seerr' | 'sonarr' | 'radarr' | 'maintainerr' | 'silo';
   url: string;
   apiKey?: string;
   token?: string;
@@ -55,6 +57,14 @@ export async function POST(req: Request) {
       result = await testTautulli(body.url, body.apiKey || getTautulliKey() || '');
     } else if (body.service === 'tracearr') {
       result = await testTracearr(body.url, body.apiKey || getTracearrKey() || '');
+    } else if (body.service === 'silo') {
+      try {
+        const url = normalizeSiloUrl(body.url);
+        const saved = getSiloProtection();
+        result = await testSilo(url, body.apiKey?.trim() || (saved.url === url ? saved.apiKey : ''));
+      } catch {
+        result = { ok: false, message: 'Invalid Silo connection settings.' };
+      }
     } else if (body.service === 'seerr') {
       result = await testSeerr(body.url, body.apiKey || getSeerrKey() || '');
     } else if (body.service === 'sonarr' || body.service === 'radarr') {
@@ -75,7 +85,7 @@ export async function POST(req: Request) {
     logEvent(
       result.ok ? 'info' : 'warn',
       'connection',
-      `Test ${body.service} (${body.url}): ${result.ok ? 'OK' : 'failed'} — ${result.message}`
+      `Test ${body.service}${body.service === 'silo' ? '' : ` (${body.url})`}: ${result.ok ? 'OK' : 'failed'} — ${result.message}`
     );
     return NextResponse.json(result);
   } catch (e) {

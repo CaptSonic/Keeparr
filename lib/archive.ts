@@ -40,6 +40,7 @@ import {
   getMediaServerType,
   getPlexBaseUrl,
   getServerToken,
+  getSiloProtection,
   getSonarrInstances,
   type ArrInstance,
 } from './settings';
@@ -47,6 +48,7 @@ import { refreshPlexSection } from './plex';
 import { listMaintainerrCollections } from './maintainerr';
 import { getReclaimSignalReadiness } from './reclaim-readiness';
 import { activePlaybackTitles } from './watch-source';
+import { siloPlaybackProtection } from './silo';
 
 export type ArchiveBlockReason =
   | 'not_found'
@@ -58,6 +60,10 @@ export type ArchiveBlockReason =
   | 'sonarr_match_missing'
   | 'sonarr_match_ambiguous'
   | 'active_downloads'
+  | 'active_playback'
+  | 'silo_active_playback'
+  | 'silo_recent_playback'
+  | 'silo_unverifiable'
   | 'no_episode_files'
   | 'placeholder_unavailable'
   | 'stale_preview'
@@ -245,6 +251,31 @@ async function currentArchiveTarget(ratingKey: string) {
     (await currentArchiveTargets()).find((target) => target.ratingKey === ratingKey) ?? null;
 }
 
+type PlaybackBlock = 'active_playback' | 'silo_active_playback' | 'silo_recent_playback' | 'silo_unverifiable';
+class ArchivePlaybackBlocked extends Error {
+  constructor(readonly reason: PlaybackBlock) { super(reason); }
+}
+
+async function archivePlaybackBlock(ratingKey: string, recheckSince?: number): Promise<PlaybackBlock | null> {
+  const config = getSiloProtection();
+  if (!config.enabled) return null;
+  const { watchAgeDays, automaticRules } = getMaintainerrConfig();
+  const cutoff = Math.floor(Date.now() / 1000) - Math.max(watchAgeDays,
+    automaticRules.show.globalDays, automaticRules.show.requesterDays) * 86400;
+  try {
+    if (getMediaServerType() !== 'plex') return 'silo_unverifiable';
+    const [plex, silo] = await Promise.all([activePlaybackTitles(), siloPlaybackProtection(Math.max(cutoff, recheckSince ?? cutoff))]);
+    if (JSON.stringify(config) !== JSON.stringify(getSiloProtection())) return 'silo_unverifiable';
+    if (silo.active.has(ratingKey)) return 'silo_active_playback';
+    if (plex.has(ratingKey)) return 'active_playback';
+    if ((silo.latest.get(ratingKey) ?? 0) > cutoff) return 'silo_recent_playback';
+    if (!silo.identifiable.has(ratingKey)) return 'silo_unverifiable';
+    return null;
+  } catch {
+    return 'silo_unverifiable';
+  }
+}
+
 export async function archiveDashboard() {
   return {
     targets: await currentArchiveTargets(true),
@@ -264,6 +295,8 @@ export async function previewArchive(
   if (target.effectiveMode !== 'archive_existing') {
     return blocked(ratingKey, target.title, 'mode_not_supported');
   }
+  const playbackBlock = await archivePlaybackBlock(ratingKey);
+  if (playbackBlock) return blocked(ratingKey, target.title, playbackBlock);
 
   const resolved = await resolveUniqueTarget(
     target.guidTvdb,
@@ -402,6 +435,7 @@ export async function executeArchive(runId: string, requestedBy: string) {
   let placeholderPlans: PlaceholderPlan[] = [];
   let manifestEpisodeIds: number[] = [];
   let sonarrDeleteCompleted = false;
+  const siloConfig = getSiloProtection();
   try {
     const [series, files, episodes, queue] = await Promise.all([
       getSonarrSeries(resolved.inst, resolved.series.id),
@@ -427,6 +461,15 @@ export async function executeArchive(runId: string, requestedBy: string) {
       finishArchiveRun(runId, 'stale', { reason: 'stale_preview' });
       return { ok: false, reason: 'stale_preview' as ArchiveBlockReason };
     }
+
+    const recheckSince = Math.floor(Date.now() / 1000) - 60;
+    const verifyPlayback = async (since?: number) => {
+      if (JSON.stringify(siloConfig) !== JSON.stringify(getSiloProtection())) throw new ArchivePlaybackBlocked('silo_unverifiable');
+      const reason = await archivePlaybackBlock(target.ratingKey, since);
+      if (reason) throw new ArchivePlaybackBlocked(reason);
+      if (JSON.stringify(siloConfig) !== JSON.stringify(getSiloProtection())) throw new ArchivePlaybackBlocked('silo_unverifiable');
+    };
+    await verifyPlayback();
 
     if (placeholderConfig.enabled) {
       placeholderPlans = buildPlaceholderPlans({
@@ -481,6 +524,7 @@ export async function executeArchive(runId: string, requestedBy: string) {
       episodes.map((episode) => episode.id),
       false
     );
+    await verifyPlayback(recheckSince);
     await deleteSonarrEpisodeFiles(
       resolved.inst,
       files.map((file) => file.id),
@@ -559,10 +603,10 @@ export async function executeArchive(runId: string, requestedBy: string) {
     }
     const result = {
       ok: false,
-      reason: 'sonarr_unavailable' as ArchiveBlockReason,
-      message: String(error),
+      reason: error instanceof ArchivePlaybackBlocked ? error.reason : 'sonarr_unavailable' as const,
+      ...(error instanceof ArchivePlaybackBlocked ? {} : { message: String(error) }),
     };
-    finishArchiveRun(runId, 'failed', result);
+    finishArchiveRun(runId, error instanceof ArchivePlaybackBlocked ? 'blocked' : 'failed', result);
     logEvent('error', 'archive', `Archive failed for ${target.title}: ${String(error)}`);
     return result;
   }

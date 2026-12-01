@@ -42,6 +42,15 @@ const putReq = (body: unknown) =>
   });
 
 describe('/api/admin/settings', () => {
+  it('stores the optional Silo connection without disclosing or forwarding a saved key to another URL', async () => {
+    await loginAs('admin', true);
+    expect((await settingsPut(putReq({ silo: { enabled: true, url: 'http://silo/' } }))).status).toBe(400);
+    expect((await settingsPut(putReq({ silo: { enabled: true, url: 'http://silo/', apiKey: 'silo-private-key' } }))).status).toBe(200);
+    expect((await settingsPut(putReq({ silo: { enabled: true, url: 'http://other' } }))).status).toBe(400);
+    const data = await settingsGet().then((r) => r.json());
+    expect(data.silo).toEqual({ enabled: true, url: 'http://silo', hasKey: true, tracearrServerId: '' });
+    expect(JSON.stringify(data)).not.toContain('silo-private-key');
+  });
   it('round-trips explicit Sonarr follow-up mapping and rejects unsafe sources', async () => {
     await loginAs('admin', true);
     const hd = { id: 'hd', name: 'Sonarr', url: 'http://hd', apiKey: 'secret' };
