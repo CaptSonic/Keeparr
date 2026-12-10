@@ -16,11 +16,50 @@ function id(value: unknown): string {
   return value;
 }
 
+function parseIpv4(hostname: string): number[] | null {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(hostname)) return null;
+  const parts = hostname.split('.').map((p) => Number(p));
+  return parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255) ? parts : null;
+}
+
+function isBlockedIpv4(parts: number[]): boolean {
+  const [a, b] = parts;
+  return a === 0 || // "this network"
+    a === 10 || // private
+    (a === 100 && b >= 64 && b <= 127) || // carrier-grade NAT
+    a === 127 || // loopback
+    (a === 169 && b === 254) || // link-local
+    (a === 172 && b >= 16 && b <= 31) || // private
+    (a === 192 && b === 168) || // private
+    a >= 224; // multicast/reserved
+}
+
+function isBlockedIpv6(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return normalized === '::1' || // loopback
+    normalized.startsWith('fe80:') || // link-local
+    normalized.startsWith('fc') || normalized.startsWith('fd') || // unique local
+    normalized === '::ffff:127.0.0.1' || normalized === '::ffff:7f00:1';
+}
+
+function assertSafeSiloHost(hostname: string): void {
+  const host = hostname.toLowerCase();
+  if (host === 'localhost' || host.endsWith('.localhost') || host.endsWith('.local') || host.endsWith('.internal')) {
+    throw new Error('Invalid Silo URL.');
+  }
+
+  const ipv4 = parseIpv4(host);
+  if (ipv4 && isBlockedIpv4(ipv4)) throw new Error('Invalid Silo URL.');
+
+  if (host.includes(':') && isBlockedIpv6(host)) throw new Error('Invalid Silo URL.');
+}
+
 export function normalizeSiloUrl(value: string): string {
   const url = new URL(value.trim());
   if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.search || url.hash) {
     throw new Error('Invalid Silo URL.');
   }
+  assertSafeSiloHost(url.hostname);
   return url.href.replace(/\/+$/, '');
 }
 
