@@ -6,6 +6,7 @@
  * `normalize*` functions are split from HTTP calls for network-free unit tests.
  */
 import { fetchJson } from './http';
+import { normalizeIntegrationBase } from './integration-url';
 import { normalizeMovieRatings, type MovieRating } from './rating-protection';
 import type { ArrInstance } from './settings';
 
@@ -129,7 +130,7 @@ export function normalizeRadarr(
 }
 
 async function arrGet<T>(inst: ArrInstance, path: string): Promise<T> {
-  const url = inst.url.replace(/\/$/, '') + '/api/v3' + path;
+  const url = normalizeIntegrationBase(inst.url) + '/api/v3' + path;
   return fetchJson<T>(url, {
     headers: { 'X-Api-Key': inst.apiKey },
     label: `${inst.name || inst.url} ${path}`,
@@ -221,7 +222,7 @@ async function arrWrite<T>(
   body: unknown,
   timeoutMs = 60_000
 ): Promise<T | null> {
-  const url = inst.url.replace(/\/$/, '') + '/api/v3' + path;
+  const url = normalizeIntegrationBase(inst.url) + '/api/v3' + path;
   let response: Response;
   try {
     response = await fetch(url, {
@@ -233,6 +234,7 @@ async function arrWrite<T>(
       },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
+      redirect: 'error',
     });
   } catch (error) {
     if (

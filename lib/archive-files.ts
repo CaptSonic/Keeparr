@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { stripTrailingSlashes } from './integration-url';
 import type { SonarrEpisode, SonarrEpisodeFile, SonarrSeries } from './arr';
 import type { ArchivePlaceholderConfig } from './settings';
 
@@ -28,6 +29,20 @@ function contained(root: string, candidate: string): boolean {
     !path.isAbsolute(relative);
 }
 
+/** Limit web-admin path changes to locations authorized by the host operator. */
+export function validateArchivePathSettings(config: ArchivePlaceholderConfig): void {
+  const root = path.resolve(process.env.ARCHIVE_ALLOWED_ROOT || '/archive');
+  const templateRoot = path.resolve(process.env.ARCHIVE_TEMPLATE_ROOT || '/placeholder');
+  const requestedRoot = path.resolve(config.archiveRoot);
+  if (!path.isAbsolute(config.archiveRoot) ||
+      (path.relative(root, requestedRoot) !== '' && !contained(root, requestedRoot))) {
+    throw new Error('Archive root must be inside the operator-configured archive directory');
+  }
+  if (!path.isAbsolute(config.templatePath) || !contained(templateRoot, path.resolve(config.templatePath))) {
+    throw new Error('Placeholder template must be inside the operator-configured template directory');
+  }
+}
+
 export function resolveArchivePath(root: string, relativePath: string): string {
   if (!path.isAbsolute(root)) throw new Error('Archive root must be an absolute path');
   if (!relativePath || path.isAbsolute(relativePath)) throw new Error('Invalid archive relative path');
@@ -41,32 +56,59 @@ export function resolveArchivePath(root: string, relativePath: string): string {
 
 export function validatePlaceholderConfig(config: ArchivePlaceholderConfig): void {
   if (!config.enabled) return;
-  if (!path.isAbsolute(config.archiveRoot)) throw new Error('Archive root must be absolute');
-  if (!config.templatePath || !path.isAbsolute(config.templatePath)) {
-    throw new Error('Placeholder template path must be absolute');
-  }
-  const template = fs.statSync(config.templatePath);
-  if (!template.isFile() || template.size === 0) {
+  const template = checkExistingPath(config.templatePath);
+  if (!template?.isFile() || template.size === 0) {
     throw new Error('Placeholder template must be a non-empty file');
   }
-  fs.mkdirSync(config.archiveRoot, { recursive: true });
-  if (fs.lstatSync(config.archiveRoot).isSymbolicLink()) {
-    throw new Error('Archive root must not be a symlink');
-  }
+  ensureDirectory(config.archiveRoot);
   fs.accessSync(config.archiveRoot, fs.constants.R_OK | fs.constants.W_OK);
 }
 
-function assertNoSymlink(root: string, targetDirectory: string): void {
-  const resolvedRoot = path.resolve(root);
-  let cursor = resolvedRoot;
-  const relative = path.relative(resolvedRoot, targetDirectory);
-  for (const segment of relative.split(path.sep).filter(Boolean)) {
+function walkAbsolute(value: string, createDirectories: boolean): fs.Stats | undefined {
+  if (!path.isAbsolute(value)) throw new Error('Archive paths must be absolute');
+  const absolute = path.resolve(value);
+  let cursor = path.parse(absolute).root;
+  const segments = absolute.slice(cursor.length).split(path.sep).filter(Boolean);
+  let stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+  for (const segment of segments) {
+    if (!stat?.isDirectory() || stat.isSymbolicLink()) throw new Error('Invalid archive directory');
     cursor = path.join(cursor, segment);
-    if (!fs.existsSync(cursor)) fs.mkdirSync(cursor);
-    if (fs.lstatSync(cursor).isSymbolicLink()) {
-      throw new Error(`Archive symlink rejected: ${cursor}`);
+    stat = fs.lstatSync(cursor, { throwIfNoEntry: false });
+    if (!stat && createDirectories) {
+      fs.mkdirSync(cursor);
+      stat = fs.lstatSync(cursor);
     }
+    if (!stat) return undefined;
+    if (stat.isSymbolicLink()) throw new Error('Archive symlink rejected');
   }
+  return stat;
+}
+
+const checkExistingPath = (value: string) => walkAbsolute(value, false);
+
+function ensureDirectory(directory: string): void {
+  if (!walkAbsolute(directory, true)?.isDirectory()) throw new Error('Invalid archive directory');
+}
+
+const safeRunId = (value: string) => /^[a-z0-9][a-z0-9-]{0,79}$/i.test(value);
+
+function stagingDirectory(root: string, stagingPath: string): string {
+  const stagingRoot = resolveArchivePath(root, '.staging');
+  const directory = path.dirname(stagingPath);
+  if (!path.isAbsolute(stagingPath) || path.relative(stagingRoot, path.dirname(directory)) !== '' ||
+      !safeRunId(path.basename(directory)) || path.resolve(stagingPath) !== stagingPath) {
+    throw new Error('Invalid archive staging path');
+  }
+  return directory;
+}
+
+function validatePlan(root: string, plan: PlaceholderPlan): void {
+  const target = resolveArchivePath(root, plan.relativePath);
+  const stagingRoot = resolveArchivePath(root, '.staging');
+  if (target !== plan.targetPath || path.relative(stagingRoot, target) === '' || contained(stagingRoot, target)) {
+    throw new Error('Invalid archive target path');
+  }
+  stagingDirectory(root, plan.stagingPath);
 }
 
 function episodeToken(episodes: SonarrEpisode[]): string {
@@ -91,7 +133,7 @@ function seriesFolderName(series: SonarrSeries): string {
 function relativeFilePath(series: SonarrSeries, file: SonarrEpisodeFile): string | null {
   if (file.relativePath) return file.relativePath.replace(/\\/g, '/');
   if (!series.path || !file.path) return null;
-  const seriesPath = series.path.replace(/\\/g, '/').replace(/\/+$/, '');
+  const seriesPath = stripTrailingSlashes(series.path.replace(/\\/g, '/'));
   const filePath = file.path.replace(/\\/g, '/');
   const prefix = `${seriesPath}/`;
   if (!filePath.toLocaleLowerCase().startsWith(prefix.toLocaleLowerCase())) return null;
@@ -126,11 +168,13 @@ export function buildPlaceholderPlans(input: {
   episodes: SonarrEpisode[];
 }): PlaceholderPlan[] {
   const { config, runId, series, files, episodes } = input;
+  if (!safeRunId(runId)) throw new Error('Invalid archive run ID');
   validatePlaceholderConfig(config);
   const extension = path.extname(config.templatePath) || '.mkv';
   const seriesFolder = seriesFolderName(series);
   const filenameBase = safePathSegment(series.title);
   return files.map((file) => {
+    if (!Number.isSafeInteger(file.id) || file.id <= 0) throw new Error('Invalid archive file ID');
     const mapped = episodes.filter((episode) => episode.episodeFileId === file.id);
     if (mapped.length === 0) throw new Error(`Episode file ${file.id} has no episodes`);
     if (mapped.some((episode) => episode.seasonNumber == null || episode.episodeNumber == null)) {
@@ -169,11 +213,14 @@ export function stagePlaceholders(
   config: ArchivePlaceholderConfig,
   plans: PlaceholderPlan[]
 ): void {
+  validatePlaceholderConfig(config);
+  if (!config.enabled) throw new Error('Archive placeholders are disabled');
   for (const plan of plans) {
-    if (fs.existsSync(plan.targetPath)) {
+    validatePlan(config.archiveRoot, plan);
+    if (checkExistingPath(plan.targetPath)) {
       throw new Error(`Archive target already exists: ${plan.relativePath}`);
     }
-    assertNoSymlink(config.archiveRoot, path.dirname(plan.stagingPath));
+    ensureDirectory(stagingDirectory(config.archiveRoot, plan.stagingPath));
     fs.copyFileSync(config.templatePath, plan.stagingPath, fs.constants.COPYFILE_EXCL);
   }
 }
@@ -183,43 +230,40 @@ export function publishPlaceholders(
   plans: PlaceholderPlan[]
 ): void {
   for (const plan of plans) {
-    assertNoSymlink(config.archiveRoot, path.dirname(plan.targetPath));
-    if (fs.existsSync(plan.targetPath)) {
+    validatePlan(config.archiveRoot, plan);
+    if (!checkExistingPath(plan.stagingPath)?.isFile()) throw new Error('Invalid staged placeholder');
+    ensureDirectory(path.dirname(plan.targetPath));
+    if (checkExistingPath(plan.targetPath)) {
       throw new Error(`Archive target already exists: ${plan.relativePath}`);
     }
   }
   for (const plan of plans) {
-    fs.renameSync(plan.stagingPath, plan.targetPath);
+    // Atomically create the target without replacing an entry created since preflight.
+    fs.linkSync(plan.stagingPath, plan.targetPath);
+    fs.unlinkSync(plan.stagingPath);
   }
   cleanupStaging(config.archiveRoot, plans[0]?.stagingPath);
 }
 
 export function cleanupStaging(root: string, stagingPath?: string): void {
   if (!stagingPath) return;
-  const stagingRoot = resolveArchivePath(root, '.staging');
-  const runDirectory = path.dirname(stagingPath);
-  if (contained(stagingRoot, runDirectory) || runDirectory === stagingRoot) {
-    fs.rmSync(runDirectory, { recursive: true, force: true });
-  }
+  const runDirectory = stagingDirectory(root, stagingPath);
+  const stat = checkExistingPath(runDirectory);
+  if (!stat) return;
+  if (!stat.isDirectory()) throw new Error('Invalid archive staging directory');
+  fs.rmSync(runDirectory, { recursive: true, force: true });
 }
 
 export function removeManagedPlaceholder(root: string, placeholderPath: string): boolean {
   const resolvedRoot = path.resolve(root);
   const target = path.resolve(placeholderPath);
   if (!contained(resolvedRoot, target)) throw new Error('Placeholder removal escaped archive root');
-  if (!fs.existsSync(resolvedRoot) || fs.lstatSync(resolvedRoot).isSymbolicLink()) {
+  if (!checkExistingPath(resolvedRoot)?.isDirectory()) {
     throw new Error('Archive root is missing or is a symlink');
   }
-  if (!fs.existsSync(target)) return false;
-  let parent = path.dirname(target);
-  while (parent !== resolvedRoot) {
-    if (!contained(resolvedRoot, parent) || fs.lstatSync(parent).isSymbolicLink()) {
-      throw new Error('Refusing to traverse an archive symlink');
-    }
-    parent = path.dirname(parent);
-  }
-  const targetStat = fs.lstatSync(target);
-  if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+  const targetStat = checkExistingPath(target);
+  if (!targetStat) return false;
+  if (!targetStat.isFile()) {
     throw new Error('Refusing to remove a non-file archive entry');
   }
   fs.unlinkSync(target);

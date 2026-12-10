@@ -3,6 +3,7 @@
  * Contract: connorgallopo/Tracearr apps/server/src/routes/publicV2/{users,history,streams,servers}.ts
  */
 import { fetchJson } from './http';
+import { normalizeIntegrationBase } from './integration-url';
 import { getTracearrUrl, getTracearrKey, getTracearrServerId } from './settings';
 import type { WatchRow } from './mediaserver/types';
 import { reportJobProgress } from './job-progress';
@@ -34,7 +35,7 @@ function ratingKey(value: unknown): string {
 }
 
 async function call(base: string, key: string, path: string, params: Record<string, string> = {}): Promise<Row> {
-  const url = new URL(`${base.replace(/\/+$/, '')}/api/v2/public/${path}`);
+  const url = new URL(`${normalizeIntegrationBase(base)}/api/v2/public/${path}`);
   for (const [name, value] of Object.entries(params)) url.searchParams.set(name, value);
   return object(await fetchJson(url.toString(), {
     headers: { Authorization: `Bearer ${key}` }, label: `Tracearr ${path}`,

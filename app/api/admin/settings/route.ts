@@ -4,6 +4,7 @@ import { mergeMaintainerrRules } from '@/lib/maintainerr-rules';
 import { requireAdmin } from '@/lib/auth';
 import { errorResponse } from '@/lib/route-helpers';
 import { normalizeSiloUrl } from '@/lib/silo';
+import { normalizeIntegrationBase } from '@/lib/integration-url';
 import {
   getPlexBaseUrl,
   getMachineId,
@@ -53,7 +54,7 @@ import {
   getOrCreateArchiveWebhookSecret,
   setArchivePlaceholderConfig,
 } from '@/lib/settings';
-import { validatePlaceholderConfig } from '@/lib/archive-files';
+import { validateArchivePathSettings, validatePlaceholderConfig } from '@/lib/archive-files';
 
 export const runtime = 'nodejs';
 
@@ -239,6 +240,12 @@ export async function PUT(req: Request) {
           (body.tracearr.serverId !== '' && !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(body.tracearr.serverId)))))) {
       return NextResponse.json({ error: 'invalid_tracearr_settings' }, { status: 400 });
     }
+    let tracearrUrl = '';
+    try {
+      if (body.tracearr?.url.trim()) tracearrUrl = normalizeIntegrationBase(body.tracearr.url);
+    } catch {
+      return NextResponse.json({ error: 'invalid_tracearr_settings' }, { status: 400 });
+    }
     let siloUrl = '';
     if (body.silo !== undefined) {
       const silo = body.silo;
@@ -263,7 +270,7 @@ export async function PUT(req: Request) {
     }
     if (body.plexWatchSource !== undefined) writeSetting('plex_watch_source', body.plexWatchSource);
     if (body.tracearr) {
-      writeSetting('tracearr_url', body.tracearr.url.trim().replace(/\/+$/, ''));
+      writeSetting('tracearr_url', tracearrUrl);
       if (body.tracearr.apiKey?.trim()) writeSetting('tracearr_api_key', body.tracearr.apiKey.trim());
       if (body.tracearr.serverId !== undefined) writeSetting('tracearr_server_id', body.tracearr.serverId);
     }
@@ -464,6 +471,7 @@ export async function PUT(req: Request) {
         return NextResponse.json({ error: 'archive_plex_root_required' }, { status: 400 });
       }
       try {
+        validateArchivePathSettings(nextArchive);
         validatePlaceholderConfig(nextArchive);
       } catch (error) {
         return NextResponse.json(

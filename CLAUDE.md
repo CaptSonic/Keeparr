@@ -60,6 +60,13 @@ or settings keys.
 
 ## What Keeparr is
 
+- Connector requests reject redirects and can be restricted by the runtime
+  `INTEGRATION_ALLOWED_ORIGINS` list. Keep LAN/Docker targets available by default.
+- Archive settings are bounded by `ARCHIVE_ALLOWED_ROOT` and
+  `ARCHIVE_TEMPLATE_ROOT`; publishing uses a no-overwrite hard link, then
+  removes the staged entry. The watch-source fingerprint is keyed using
+  `SESSION_SECRET`; a fresh watch sync is required on upgrade.
+
 Media-server-login web app (Plex/Jellyfin/Emby) for deciding what media to **keep**
 and reporting what can be reclaimed. Report-only by default. The optional Maintainerr
 bridge changes collection membership, not media files; the separately approved Sonarr

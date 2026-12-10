@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { normalizeIntegrationBase } from './integration-url';
 import { protectedMovieRatings, type CachedMovieRating } from './rating-cache';
 import { defaultRatingProtection } from './rating-protection';
 import { getRadarrInstances } from './settings';
@@ -94,14 +95,6 @@ interface MaintainerrMember {
   mediaServerId: string;
 }
 
-function baseUrl(value: string): string {
-  const parsed = new URL(value);
-  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-    throw new Error('Maintainerr URL must use HTTP or HTTPS.');
-  }
-  return parsed.toString().replace(/\/$/, '');
-}
-
 async function maintainerrRequest(
   base: string,
   path: string,
@@ -109,12 +102,13 @@ async function maintainerrRequest(
 ): Promise<unknown> {
   let response: Response;
   try {
-    response = await fetch(`${baseUrl(base)}${path}`, {
+    response = await fetch(`${normalizeIntegrationBase(base)}${path}`, {
       ...init,
       headers: init?.body
         ? { 'Content-Type': 'application/json', ...init.headers }
         : init?.headers,
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      redirect: 'error',
     });
   } catch (error) {
     if (

@@ -598,6 +598,21 @@ Notes for every install method:
 - **Complete first-run setup on a trusted network.** The first account to sign in
   becomes the admin/owner, so choose your server and log in as admin *before*
   exposing Keeparr to the internet.
+- **Integration connections:** Enter the final HTTP(S) URL rather than a URL
+  that redirects. To restrict connector requests (including the first-run
+  Jellyfin/Emby probe), set `INTEGRATION_ALLOWED_ORIGINS` to a comma-separated
+  list of exact origins, including the scheme and non-default port. Include
+  `https://plex.tv` and `https://api.github.com` if using Plex sign-in and the
+  update check. Use trusted hostnames and network egress controls when needed;
+  without the list, configurable LAN/Docker destinations remain available.
+- **Archive paths:** Archive settings may only select locations inside
+  `/archive` and `/placeholder` by default. For custom mount locations set
+  `ARCHIVE_ALLOWED_ROOT` and `ARCHIVE_TEMPLATE_ROOT` on the server before
+  saving those settings. Keep the staging and published paths on the same
+  filesystem with hard-link support and do not give other apps write access.
+- **After upgrading:** Run a Watch sync once before relying on watch-data-based
+  cleanup decisions. The new keyed fingerprint invalidates the old watch cache's
+  freshness marker; no configured credentials need to be re-entered.
 - For the free-space header, mount media share(s) **read-only** (e.g.
   `/mnt/user/Movies:/media/movies:ro`) and map each library to its container
   path under **Settings → Connections**. Optional.

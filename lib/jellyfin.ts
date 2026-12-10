@@ -1,4 +1,5 @@
 import { fetchJson } from './http';
+import { normalizeIntegrationBase } from './integration-url';
 import { getMediaDeviceId, type MediaServerType } from './settings';
 import type { LibraryKind } from './types';
 import type { BackendItem, BackendSection } from './mediaserver/types';
@@ -46,7 +47,7 @@ function authHeaders(token?: string): Record<string, string> {
   return { Authorization: v, 'X-Emby-Authorization': v };
 }
 
-const base = (url: string) => url.trim().replace(/\/$/, '');
+const base = normalizeIntegrationBase;
 
 export interface JellyfinAuthResult {
   accessToken: string;
@@ -68,6 +69,7 @@ export async function authenticateByName(
     },
     body: JSON.stringify({ Username: username, Pw: password }),
     signal: AbortSignal.timeout(15_000),
+    redirect: 'error',
   });
   if (res.status === 401) throw new Error('Invalid username or password.');
   if (!res.ok) throw new Error(`Jellyfin auth → HTTP ${res.status}`);
@@ -181,6 +183,7 @@ export async function itemExists(
     {
       headers: { ...authHeaders(token), Accept: 'application/json' },
       signal: AbortSignal.timeout(15_000),
+      redirect: 'error',
     }
   );
   if (response.status === 404) return false;

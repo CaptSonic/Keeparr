@@ -1,4 +1,5 @@
 import { fetchJson } from './http';
+import { integrationRequestUrl, normalizeIntegrationBase } from './integration-url';
 import { mapConcurrent } from './concurrency';
 import { performance } from 'node:perf_hooks';
 import type { CollectionReadDiagnostics } from './collection-diagnostics';
@@ -247,7 +248,8 @@ export async function getSharedUsers(
   adminToken: string,
   machineId: string
 ): Promise<SharedUser[]> {
-  const res = await fetch(`${PLEX_TV}/api/users`, {
+  const res = await fetch(integrationRequestUrl(`${PLEX_TV}/api/users`).href, {
+    redirect: 'error',
     headers: {
       'X-Plex-Token': adminToken,
       'X-Plex-Client-Identifier': getClientId(),
@@ -272,7 +274,8 @@ export async function checkServerAccess(params: {
   adminPlexId: string;
 }): Promise<boolean> {
   if (params.userPlexId === params.adminPlexId) return true;
-  const res = await fetch(`${PLEX_TV}/api/users`, {
+  const res = await fetch(integrationRequestUrl(`${PLEX_TV}/api/users`).href, {
+    redirect: 'error',
     headers: {
       'X-Plex-Token': params.adminToken,
       'X-Plex-Client-Identifier': getClientId(),
@@ -292,7 +295,9 @@ export async function checkServerAccess(params: {
 // ---------------------------------------------------------------------------
 
 function pmsUrl(baseUrl: string, path: string, token: string): string {
-  const u = new URL(path, baseUrl.replace(/\/$/, '') + '/');
+  const base = new URL(normalizeIntegrationBase(baseUrl));
+  const u = new URL(path, base);
+  if (u.origin !== base.origin) throw new Error('Invalid Plex API path');
   u.searchParams.set('X-Plex-Token', token);
   return u.toString();
 }
@@ -414,6 +419,7 @@ export async function getMetadataIfPresent(
 ): Promise<PlexMetadata | null> {
   const path = `/library/metadata/${encodeURIComponent(ratingKey)}`;
   const response = await fetch(pmsUrl(baseUrl, path, token), {
+    redirect: 'error',
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(15_000),
   });
@@ -762,6 +768,7 @@ export async function refreshPlexSection(
 ): Promise<void> {
   const path = `/library/sections/${encodeURIComponent(sectionId)}/refresh`;
   const response = await fetch(pmsUrl(baseUrl, path, token), {
+    redirect: 'error',
     method: 'GET',
     headers: { Accept: 'application/json' },
     signal: AbortSignal.timeout(15_000),

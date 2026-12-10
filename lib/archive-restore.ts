@@ -55,8 +55,8 @@ export async function repairArchivePlaceholder(input: {
   if (group.length === 0) return { ok: false, repaired: 0, error: 'failed_manifest_missing' };
 
   let stagingPath: string | undefined;
+  const config = getArchivePlaceholderConfig();
   try {
-    const config = getArchivePlaceholderConfig();
     if (!config.enabled) throw new Error('Archive placeholders are disabled');
     validatePlaceholderConfig(config);
     const [series, episodes, files] = await Promise.all([
@@ -126,8 +126,8 @@ export async function repairArchivePlaceholder(input: {
     return { ok: true, repaired: group.length };
   } catch (error) {
     const message = String(error);
-    const config = getArchivePlaceholderConfig();
-    if (stagingPath && config.archiveRoot) cleanupStaging(config.archiveRoot, stagingPath);
+    try { cleanupStaging(config.archiveRoot, stagingPath); }
+    catch { logEvent('warn', 'archive', 'Could not clean placeholder repair staging directory.'); }
     setArchiveEpisodesStatus(
       selected.instanceId,
       group.map((row) => row.episodeId),

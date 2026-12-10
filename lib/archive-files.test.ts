@@ -1,13 +1,15 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildPlaceholderPlans,
+  cleanupStaging,
   publishPlaceholders,
   removeManagedPlaceholder,
   resolveArchivePath,
   stagePlaceholders,
+  validateArchivePathSettings,
   type PlaceholderPlan,
 } from './archive-files';
 
@@ -23,7 +25,10 @@ beforeEach(() => {
   fs.writeFileSync(template, 'playable-placeholder');
 });
 
-afterEach(() => fs.rmSync(temp, { recursive: true, force: true }));
+afterEach(() => {
+  vi.unstubAllEnvs();
+  fs.rmSync(temp, { recursive: true, force: true });
+});
 
 const config = () => ({
   enabled: true,
@@ -36,6 +41,25 @@ const config = () => ({
 });
 
 describe('archive placeholder files', () => {
+  it('limits archive settings to operator-authorized locations', () => {
+    vi.stubEnv('ARCHIVE_ALLOWED_ROOT', root);
+    vi.stubEnv('ARCHIVE_TEMPLATE_ROOT', temp);
+    expect(() => validateArchivePathSettings(config())).not.toThrow();
+    expect(() => validateArchivePathSettings({ ...config(), archiveRoot: temp })).toThrow(/operator-configured/);
+    expect(() => validateArchivePathSettings({ ...config(), templatePath: path.join(temp, '..', 'template.mkv') }))
+      .toThrow(/operator-configured/);
+  });
+
+  it('cleans up only a single staging run and rejects linked directories', () => {
+    const staging = path.join(root, '.staging');
+    const outside = path.join(temp, 'other');
+    fs.mkdirSync(staging);
+    fs.mkdirSync(outside);
+    fs.symlinkSync(outside, path.join(staging, 'run-linked'), 'junction');
+    expect(() => cleanupStaging(root, path.join(staging, 'file.mkv'))).toThrow(/staging path/);
+    expect(() => cleanupStaging(root, path.join(staging, 'run-linked', 'file.mkv'))).toThrow(/symlink/);
+    expect(fs.existsSync(outside)).toBe(true);
+  });
   it('rejects traversal and absolute relative paths', () => {
     expect(() => resolveArchivePath(root, '../outside.mkv')).toThrow(/traversal|escapes/);
     expect(() => resolveArchivePath(root, path.resolve(temp, 'outside.mkv'))).toThrow(/relative/);

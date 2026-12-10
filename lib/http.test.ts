@@ -21,7 +21,7 @@ function fakeRes(opts: {
 }
 
 describe('fetchJson', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); });
 
   it('parses a JSON response', async () => {
     vi.spyOn(globalThis, 'fetch').mockResolvedValue(
@@ -66,8 +66,8 @@ describe('fetchJson', () => {
       .mockResolvedValue(fakeRes({ contentType: 'application/json', body: {} }));
     await fetchJson('http://x', { label: 'X' });
     expect(m).toHaveBeenCalledWith(
-      'http://x',
-      expect.objectContaining({ signal: expect.any(AbortSignal) })
+      'http://x/',
+      expect.objectContaining({ signal: expect.any(AbortSignal), redirect: 'error' })
     );
   });
 
@@ -81,11 +81,19 @@ describe('fetchJson', () => {
       headers: { 'X-Api-Key': 'k' },
     });
     expect(m).toHaveBeenCalledWith(
-      'http://x',
+      'http://x/',
       expect.objectContaining({
         method: 'POST',
         headers: expect.objectContaining({ 'X-Api-Key': 'k', Accept: 'application/json' }),
       })
     );
+  });
+
+  it('only sends requests to origins allowed by the host operator when configured', async () => {
+    vi.stubEnv('INTEGRATION_ALLOWED_ORIGINS', 'http://tracearr:3000, https://silo.example');
+    const fetch = vi.spyOn(globalThis, 'fetch').mockResolvedValue(Response.json({}));
+    await expect(fetchJson('http://tracearr:3000/api/v2', { label: 'Tracearr' })).resolves.toEqual({});
+    await expect(fetchJson('http://other:3000/api/v2', { label: 'Tracearr' })).rejects.toThrow('not allowed');
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

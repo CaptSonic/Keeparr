@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { defaultRatingProtection, mergeRatingProtection, type RatingProtectionConfig } from './rating-protection';
 import { deleteSetting, getSetting, setSetting, resetMaintainerrRuleTracking } from './queries';
 import { defaultMaintainerrRules, mergeMaintainerrRules, type MaintainerrAutomaticRules } from './maintainerr-rules';
@@ -7,6 +7,7 @@ import { pendingMemberships } from './maintainerr-journal';
 import {
   DEFAULT_BACKUP_RETENTION,
   DEFAULT_JOB_SCHEDULES,
+  SESSION_SECRET,
   type JobSchedule,
 } from './config';
 
@@ -168,7 +169,10 @@ export function getWatchSourceFingerprint(): string | null {
           getServerId(), getServerBaseUrl(), getServerToken()]
         : [type, getTautulliUrl(), getTautulliKey()])
       : [type, getServerId(), getServerBaseUrl(), getServerToken()];
-  return createHash('sha256').update(JSON.stringify(source)).digest('hex');
+  // This is a cache identity, not a password verifier. Key it so a stored
+  // fingerprint cannot be used to guess the upstream credentials offline.
+  return createHmac('sha256', SESSION_SECRET).update('watch-source:v1\0')
+    .update(JSON.stringify(source)).digest('hex');
 }
 
 // --- Seerr ---

@@ -1,3 +1,5 @@
+import { integrationRequestUrl } from './integration-url';
+
 /**
  * Fetch JSON from an external service, failing with a CLEAR message instead of a
  * raw "Unexpected token '<'" SyntaxError when the response isn't JSON. That
@@ -18,10 +20,11 @@ export async function fetchJson<T = unknown>(
 ): Promise<T> {
   let res: Response;
   try {
-    res = await fetch(url, {
+    res = await fetch(integrationRequestUrl(url).href, {
       method: opts.method ?? 'GET',
       headers: { Accept: 'application/json', ...(opts.headers ?? {}) },
       signal: AbortSignal.timeout(opts.timeoutMs ?? 15_000),
+      redirect: 'error',
     });
   } catch (e) {
     if (e instanceof DOMException && e.name === 'TimeoutError') {

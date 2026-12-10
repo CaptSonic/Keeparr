@@ -7,6 +7,7 @@ import {
   type MediaServerType,
 } from '@/lib/settings';
 import { getPublicServerInfo } from '@/lib/jellyfin';
+import { normalizeIntegrationBase } from '@/lib/integration-url';
 
 export const runtime = 'nodejs';
 
@@ -36,23 +37,15 @@ export async function POST(req: Request) {
 
     // Jellyfin / Emby: verify the URL is reachable before saving it, so the
     // login form that follows can authenticate against it.
-    const trimmed = (url ?? '').trim().replace(/\/$/, '');
-    if (!trimmed) {
+    if (typeof url !== 'string' || !url.trim()) {
       return NextResponse.json({ error: 'url_required' }, { status: 400 });
     }
-    // Restrict the pre-auth probe to http(s). This endpoint is unauthenticated
-    // during first-run, so before fetching an operator-supplied URL we reject
-    // non-HTTP schemes (file:, gopher:, etc.) that could be used to probe the
-    // host. We deliberately do NOT block private/loopback ranges — the legitimate
-    // target is a LAN media server on a private IP. (Complete first-run setup on a
-    // trusted network before exposing Keeparr; see README.)
-    let parsed: URL;
+    // First run can intentionally target a LAN media server. Deployments can
+    // pin permitted origins through host-managed configuration.
+    let trimmed: string;
     try {
-      parsed = new URL(trimmed);
+      trimmed = normalizeIntegrationBase(url);
     } catch {
-      return NextResponse.json({ error: 'bad_url' }, { status: 400 });
-    }
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
       return NextResponse.json({ error: 'bad_url' }, { status: 400 });
     }
     let info;

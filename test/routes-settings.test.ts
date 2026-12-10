@@ -83,7 +83,8 @@ describe('/api/admin/settings', () => {
   it('rejects invalid Tracearr configuration before changing other settings', async () => {
     await loginAs('admin', true);
     for (const patch of [{ plexWatchSource: 'invalid' }, { tracearr: null },
-      { tracearr: { url: 'http://tracearr', serverId: 'not-a-uuid' } }]) {
+      { tracearr: { url: 'http://tracearr', serverId: 'not-a-uuid' } },
+      { tracearr: { url: 'http://tracearr/proxy?unexpected=1' } }]) {
       expect((await settingsPut(putReq({ ...patch, appTitle: 'should-not-save' }))).status).toBe(400);
       expect(readSetting('app_title')).not.toBe('should-not-save');
     }

@@ -17,10 +17,10 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint",
+    "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "verify": "vitest run && next build",
+    "verify": "npm run typecheck && npm test && npm run build",
     "seed": "tsx scripts/seed.mts"
   },
   "dependencies": {
